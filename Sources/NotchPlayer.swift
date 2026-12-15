@@ -862,26 +862,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             else { self.resetArtworkSwipe() }
             self.media.progress.setVisible(self.model.expanded)
             self.media.spectrum.setVisible(!self.model.expanded)
-            self.updateLyricPresentation()
             self.panel.hasShadow = false
             self.panel.invalidateShadow()
             self.focusRelease?.cancel()
+            self.focusRelease = nil
             if self.model.expanded {
                 self.menuBarAppearance.refresh()
                 self.panel.acceptsKeyboardFocus = true
                 self.panel.makeKey()
                 self.model.nativeGlassIsActive = self.panel.isKeyWindow
+            } else if self.model.showsLyrics && !self.model.outputPickerPresented {
+                // Give up key status before the lyric lens reappears. Let the outgoing optics
+                // finish fading with the existing morph instead of refreshing them afterward.
+                self.releasePanelKeyboardFocus()
             } else {
                 // Retain active native optics until the closing morph has hidden the glass.
                 let release = DispatchWorkItem { [weak self] in
                     guard let self, !self.model.expanded else { return }
-                    self.panel.acceptsKeyboardFocus = false
-                    self.panel.resignKey()
-                    self.model.nativeGlassIsActive = false
+                    self.finishPanelFocusRelease()
                 }
                 self.focusRelease = release
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.55, execute: release)
             }
+            self.updateLyricPresentation()
         }
         panel.escape = { [weak self] in self?.collapse() }
         model.requestClose = { [weak self] in self?.collapse() }
@@ -890,10 +893,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         presenceSubscription = media.$sessionActive.removeDuplicates().sink { [weak self] in self?.setMusicPresence($0) }
         lyricsSubscription = media.lyrics.$ready.removeDuplicates().sink { [weak self] ready in
             guard let self else { return }
+            self.prepareForCompactLyrics(wanted: self.model.wantsLyrics, ready: ready)
             self.model.setLyrics(wanted: self.model.wantsLyrics, ready: ready)
         }
         lyricsSettingsSubscription = lyricsSettings.$isEnabled.removeDuplicates().sink { [weak self] enabled in
             guard let self else { return }
+            self.prepareForCompactLyrics(wanted: enabled, ready: self.model.lyricsReady)
             self.model.setLyrics(wanted: enabled, ready: self.model.lyricsReady)
             self.updateLyricPresentation()
         }
@@ -1019,10 +1024,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             } completion: { [weak self] in
                 guard let self, self.presenceGeneration == generation else { return }
                 self.panel.orderOut(nil)
-                self.focusRelease?.cancel()
-                self.panel.acceptsKeyboardFocus = false
-                self.panel.resignKey()
-                self.model.nativeGlassIsActive = false
+                self.finishPanelFocusRelease()
             }
         }
     }
@@ -1030,12 +1032,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if model.expanded { model.nativeGlassIsActive = true }
     }
     func windowDidResignKey(_ notification: Notification) {
-        guard !model.outputPickerPresented else { return }
-        // Hide the inactive material immediately, then let the rim and geometry close normally.
+        guard model.expanded, !model.outputPickerPresented else { return }
+        // A different window took focus while the player was open.
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) { model.nativeGlassIsActive = false }
-        if model.expanded { collapse() }
+        collapse()
+    }
+
+    private func releasePanelKeyboardFocus() {
+        panel.acceptsKeyboardFocus = false
+        if panel.isKeyWindow { panel.resignKey() }
+    }
+
+    private func finishPanelFocusRelease() {
+        focusRelease?.cancel()
+        focusRelease = nil
+        releasePanelKeyboardFocus()
+        if model.nativeGlassIsActive { model.nativeGlassIsActive = false }
+    }
+
+    private func prepareForCompactLyrics(wanted: Bool, ready: Bool) {
+        // A lyric lookup may finish while the no-lyrics close is running.
+        guard !model.expanded, wanted, ready, model.layout.lyricWidth > 0,
+              focusRelease != nil, !model.outputPickerPresented else { return }
+        focusRelease?.cancel()
+        focusRelease = nil
+        releasePanelKeyboardFocus()
     }
     func placeWindow() {
         guard let screen = NSScreen.screens.first(where: { $0.safeAreaInsets.top > 0 }) ?? NSScreen.main else { return }
