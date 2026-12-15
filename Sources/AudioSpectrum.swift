@@ -109,6 +109,7 @@ final class AudioSpectrum: ObservableObject {
     private let captureQueue = DispatchQueue(label: "local.nooklab.capture")
     private var generation = 0
     private var timer: Timer?
+    private var visible = true
     private var activeSource: String?
     private var previousTick = ProcessInfo.processInfo.systemUptime
 
@@ -146,10 +147,21 @@ final class AudioSpectrum: ObservableObject {
             }
         }
     }
+    func setVisible(_ visible: Bool) {
+        guard self.visible != visible else { return }
+        self.visible = visible
+        if visible {
+            if activeSource != nil || levels.contains(where: { $0 > 0 }) { startSmoothing() }
+        } else {
+            // Keep the tap primed so the waveform can resume immediately as the panel closes.
+            timer?.invalidate()
+            timer = nil
+        }
+    }
     private func startSmoothing() {
-        guard timer == nil else { return }
+        guard visible, timer == nil else { return }
         previousTick = ProcessInfo.processInfo.systemUptime
-        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
             guard let self else { return }
             let now = ProcessInfo.processInfo.systemUptime
             let dt = min(0.1, now - self.previousTick)

@@ -14,6 +14,10 @@ final class NookModel: ObservableObject {
     @Published var usesBlackHeader = false
     @Published var pinned = false
     @Published var hovering = false
+    @Published var wantsLyrics = true
+    @Published var lyricsReady = false
+    @Published var menuBarUsesLightText = true
+    var showsLyrics: Bool { wantsLyrics && lyricsReady && layout.lyricWidth > 0 }
     @Published var scrubbing = false
     @Published private(set) var outputPickerPresented = false
     weak var outputPickerButton: NSButton?
@@ -111,6 +115,7 @@ struct SiriGlassSurface: View, Animatable {
     var progress: CGFloat
     var panelAppearance: PanelAppearance
     var outline: NotchOutline
+    var compactFillOpacity: Double = 1
     var animatableData: CGFloat {
         get { progress }
         set { progress = newValue }
@@ -155,7 +160,7 @@ struct SiriGlassSurface: View, Animatable {
             .opacity(usesBlackHeader ? reveal : 0)
             outline
                 .fill(Color(nsColor: PanelAppearance.compactBackground))
-                .opacity(1 - reveal)
+                .opacity((1 - reveal) * compactFillOpacity)
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
@@ -230,6 +235,52 @@ struct GlassReflectionStroke: View {
     }
 }
 
+private struct CompactLyricGlass: View {
+    let outline: NotchOutline
+    let seam: CGFloat
+    let usesLightText: Bool
+
+    var body: some View {
+        GeometryReader { geometry in
+            // The inner lens edge extends under opaque black, hiding its vertical highlight.
+            let start = max(0, seam - 36)
+            let width = max(0, geometry.size.width - start)
+            if width > 0 {
+                lens
+                    .frame(width: width, height: geometry.size.height)
+                    .offset(x: start)
+            }
+            outline.fill(.black)
+                .mask(alignment: .leading) {
+                    let radius = NotchCorners.bottomRadius(height: geometry.size.height, compactHeight: outline.compactHeight)
+                    UnevenRoundedRectangle(topLeadingRadius: 0, bottomLeadingRadius: 0,
+                                            bottomTrailingRadius: radius, topTrailingRadius: 0, style: .continuous)
+                        .frame(width: max(0, seam))
+                }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    @ViewBuilder private var lens: some View {
+        if #available(macOS 26.0, *) {
+            var nativeOutline: NotchOutline {
+                var shape = outline
+                shape.opticalTopExtension = 32
+                return shape
+            }
+            Color.clear
+                .glassEffect(.clear, in: nativeOutline)
+                .glassEffectTransition(.identity)
+                .environment(\.appearsActive, true)
+                .environment(\.colorScheme, usesLightText ? .dark : .light)
+                .materialActiveAppearance(.active)
+        } else {
+            StableBackdrop(expanded: true).clipShape(outline)
+        }
+    }
+}
+
 struct NotchMorph: AnimatableModifier {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var nativeGlassIsActive: Bool
@@ -239,13 +290,16 @@ struct NotchMorph: AnimatableModifier {
     var presence: CGFloat
     var layout: NotchLayout
     var closedSize: CGSize
+    var compactShift: CGFloat
+    var menuBarUsesLightText: Bool
     var dragX: CGFloat
     var dragY: CGFloat
-    var animatableData: AnimatablePair<AnimatablePair<CGFloat, CGFloat>, AnimatablePair<CGFloat, CGFloat>> {
-        get { .init(.init(progress, presence), .init(closedSize.width, closedSize.height)) }
+    var animatableData: AnimatablePair<AnimatablePair<CGFloat, CGFloat>, AnimatablePair<AnimatablePair<CGFloat, CGFloat>, CGFloat>> {
+        get { .init(.init(progress, presence), .init(.init(closedSize.width, closedSize.height), compactShift)) }
         set {
             progress = newValue.first.first; presence = newValue.first.second
-            closedSize = CGSize(width: newValue.second.first, height: newValue.second.second)
+            closedSize = CGSize(width: newValue.second.first.first, height: newValue.second.first.second)
+            compactShift = newValue.second.second
         }
     }
     func body(content: Content) -> some View {
@@ -253,14 +307,27 @@ struct NotchMorph: AnimatableModifier {
         let size = GlassMotion.size(progress: progress, closed: closedSize, open: layout.expandedSize)
         let tension = reduceMotion ? 0 : GlassMotion.presenceTension(progress: presence) * (1 - min(1, max(0, progress)))
         let outline = NotchOutline(compactHeight: topHeight, compactTension: tension)
+        let shift = compactShift * (1 - min(1, max(0, progress))) * min(1, max(0, presence))
+        let split = glassReveal(compactShift, from: 4, to: 24) * (1 - glassReveal(progress, from: 0, to: 0.25))
         content
             .frame(width: (reduceMotion ? size.width : GlassMotion.presenceWidth(progress: presence, notchWidth: layout.hardwareWidth, visibleWidth: size.width)) + abs(dragX) * 0.1,
                    height: size.height + dragY * 0.12, alignment: .top)
             .modifier(NotchCornerContainer(topHeight: topHeight, height: size.height))
             .clipShape(outline)
             .background {
-                SiriGlassSurface(nativeGlassIsActive: nativeGlassIsActive, usesBlackHeader: usesBlackHeader, topHeight: topHeight,
-                                 progress: progress, panelAppearance: panelAppearance, outline: outline)
+                ZStack {
+                    if split > 0 {
+                        GeometryReader { geometry in
+                            let seam = geometry.size.width / 2 - shift + layout.hardwareWidth / 2
+                            CompactLyricGlass(outline: outline, seam: min(geometry.size.width, seam),
+                                              usesLightText: menuBarUsesLightText)
+                        }
+                        .opacity(split)
+                    }
+                    SiriGlassSurface(nativeGlassIsActive: nativeGlassIsActive, usesBlackHeader: usesBlackHeader, topHeight: topHeight,
+                                     progress: progress, panelAppearance: panelAppearance, outline: outline,
+                                     compactFillOpacity: 1 - split)
+                }
             }
             .background { GlassLiftShadow(progress: progress, outline: outline) }
             .overlay { GlassReflectionStroke(topHeight: usesBlackHeader ? topHeight : 0, progress: progress, outline: outline) }
@@ -273,6 +340,7 @@ struct NotchMorph: AnimatableModifier {
                     .allowsHitTesting(false).accessibilityHidden(true)
             }
             .opacity(glassReveal(presence, from: 0, to: 0.28))
+            .offset(x: shift)
     }
 }
 
@@ -321,7 +389,7 @@ struct MusicView: View {
         VStack(spacing: 0) {
             VStack(spacing: 0) {
                 header
-                    .frame(width: model.layout.compactSize(hovering: model.hovering).width)
+                    .frame(width: model.layout.compactSize(hovering: model.hovering, lyrics: model.showsLyrics).width)
                     .modifier(PanelContentMotion(progress: model.expanded ? 1 : 0, compact: true))
                     .allowsHitTesting(!model.expanded)
                     .accessibilityHidden(model.expanded)
@@ -333,7 +401,9 @@ struct MusicView: View {
             .modifier(NotchMorph(nativeGlassIsActive: model.nativeGlassIsActive, usesBlackHeader: model.usesBlackHeader, panelAppearance: panelAppearance,
                                  progress: model.expanded ? 1 : 0,
                                  presence: model.musicVisible ? 1 : 0,
-                                 layout: model.layout, closedSize: model.layout.compactSize(hovering: model.hovering),
+                                 layout: model.layout, closedSize: model.layout.compactSize(hovering: model.hovering, lyrics: model.showsLyrics),
+                                 compactShift: model.layout.lyricExtension(visible: model.showsLyrics) / 2,
+                                 menuBarUsesLightText: model.menuBarUsesLightText,
                                  dragX: model.dragX, dragY: model.dragY))
             .offset(x: model.dragX * 0.12)
             .contentShape(NotchOutline(compactHeight: model.layout.topHeight))
@@ -366,10 +436,15 @@ struct MusicView: View {
         .environment(\.appearsActive, true)
     }
     private var header: some View {
-        HStack {
+        HStack(spacing: NotchLayout.compactHeaderSpacing) {
             cover(size: model.layout.compactArtworkSize, expanded: false).accessibilityLabel("展开音乐播放器")
                 .modifier(CompactWingReveal(progress: model.musicVisible ? 1 : 0, inwardOffset: 12))
             Spacer(minLength: 0)
+            if model.showsLyrics {
+                CompactLyricLine(lyrics: media.lyrics, usesLightText: model.menuBarUsesLightText)
+                    .frame(width: model.layout.lyricWidth)
+                    .padding(.trailing, model.layout.lyricTrailingPadding(hovering: model.hovering))
+            }
             bars.frame(width: 20, height: 16).accessibilityLabel(media.playing ? "正在播放" : "播放已暂停")
                 .modifier(CompactWingReveal(progress: model.musicVisible ? 1 : 0, inwardOffset: -12))
         }
@@ -452,7 +527,8 @@ struct MusicView: View {
     private var bars: some View {
         SpectrumBars(spectrum: media.spectrum,
                      gradients: media.artworkColors.waveformGradients(barCount: SpectrumAnalyzer.ranges.count,
-                                                                      background: PanelAppearance.compactBackground))
+                                                                      background: PanelAppearance.compactBackground),
+                     needsDarkRim: model.showsLyrics && !model.menuBarUsesLightText)
     }
 }
 
@@ -520,8 +596,9 @@ struct VolumeControl: View {
 struct SpectrumBars: View {
     @ObservedObject var spectrum: AudioSpectrum
     var gradients: [ArtworkPalette.WaveformGradient]
+    var needsDarkRim: Bool
     var body: some View {
-        SpectrumBarDisplay(levels: spectrum.levels, gradients: gradients)
+        SpectrumBarDisplay(levels: spectrum.levels, gradients: gradients, needsDarkRim: needsDarkRim)
             .help(spectrum.status)
     }
 }
@@ -570,9 +647,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let appUpdater = AppUpdater()
     let menuBarAppearance = MenuBarAppearance()
     let expandedPanel = ExpandedPanelSettings()
+    let lyricsSettings = CompactLyricsSettings()
     lazy var settings = SettingsWindowController(updater: appUpdater, menuBarAppearance: menuBarAppearance,
-                                                 expandedPanel: expandedPanel)
+                                                 expandedPanel: expandedPanel, lyricsSettings: lyricsSettings)
     private var appearanceSubscription: AnyCancellable?
+    private var menuBarTextSubscription: AnyCancellable?
     private var panelStyleSubscription: AnyCancellable?
     private var launchedAtLogin = false
     var panel: NookPanel!
@@ -586,7 +665,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var focusRelease: DispatchWorkItem?
     var dismissedUntilExit = false
     var presenceSubscription: AnyCancellable?
+    var lyricsSubscription: AnyCancellable?
+    var lyricsSettingsSubscription: AnyCancellable?
     var presenceGeneration = 0
+    private var compactScrollX: CGFloat = 0
+    private var compactScrollY: CGFloat = 0
+    private var compactSwipeEnd: DispatchWorkItem?
     func applicationWillFinishLaunching(_ notification: Notification) {
         let event = NSAppleEventManager.shared().currentAppleEvent
         launchedAtLogin = event?.paramDescriptor(forKeyword: keyAELaunchedAsLogInItem) != nil
@@ -598,6 +682,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         model.usesBlackHeader = menuBarAppearance.usesBlackHeader
         appearanceSubscription = menuBarAppearance.$usesBlackHeader.removeDuplicates().sink { [weak self] black in
             withAnimation(.easeInOut(duration: 0.25)) { self?.model.usesBlackHeader = black }
+        }
+        menuBarTextSubscription = menuBarAppearance.$menuBarUsesLightText.removeDuplicates().sink { [weak self] light in
+            self?.model.menuBarUsesLightText = light
         }
         installApplicationMenu()
         model.showSettings = { [weak self] in self?.showSettings() }
@@ -634,6 +721,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         model.expansionChanged = { [weak self] in
             guard let self else { return }
             self.media.progress.setVisible(self.model.expanded)
+            self.media.spectrum.setVisible(!self.model.expanded)
+            self.updateLyricPresentation()
             self.panel.hasShadow = false
             self.panel.invalidateShadow()
             self.focusRelease?.cancel()
@@ -659,6 +748,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         placeWindow()
         panel.ignoresMouseEvents = true
         presenceSubscription = media.$sessionActive.removeDuplicates().sink { [weak self] in self?.setMusicPresence($0) }
+        lyricsSubscription = media.lyrics.$ready.removeDuplicates().sink { [weak self] ready in
+            guard let self else { return }
+            withAnimation(self.model.resetSpring) { self.model.lyricsReady = ready }
+        }
+        lyricsSettingsSubscription = lyricsSettings.$isEnabled.removeDuplicates().sink { [weak self] enabled in
+            guard let self else { return }
+            withAnimation(self.model.resetSpring) { self.model.wantsLyrics = enabled }
+            self.updateLyricPresentation()
+        }
         media.start()
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .keyDown]) { [weak self] event in
             guard let self, self.model.acceptsInteraction else { return event }
@@ -669,9 +767,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         // The menu-bar/notch strip can route real clicks to another process.
         // Handle only our collapsed region and expanded output button; no global keyboard monitoring.
-        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] _ in
+        globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .scrollWheel]) { [weak self] event in
             guard let self, self.model.acceptsInteraction else { return }
             let point = NSEvent.mouseLocation
+            if event.type == .scrollWheel {
+                if !self.model.expanded && self.interactionRect.contains(point) { self.compactSwipe(event) }
+                return
+            }
             if self.openOutputPicker(at: point) { return }
             guard !self.model.expanded else { return }
             guard self.interactionRect.contains(point) else { return }
@@ -723,6 +825,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.ignoresMouseEvents = true
         mouseTimer?.invalidate(); mouseTimer = nil
         gestureEnd?.cancel()
+        compactSwipeEnd?.cancel()
+        compactScrollX = 0
+        compactScrollY = 0
         panel.contentView?.menu?.cancelTracking()
         model.outputPickerButton?.menu?.cancelTracking()
         if visible {
@@ -737,6 +842,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     ? .easeOut(duration: 0.18) : .smooth(duration: 0.82)
                 withAnimation(animation, completionCriteria: .removed) {
                     self.model.musicVisible = true
+                    self.updateLyricPresentation()
                 } completion: { [weak self] in
                     guard let self, self.presenceGeneration == generation else { return }
                     self.model.acceptsInteraction = true
@@ -753,6 +859,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             withAnimation(animation, completionCriteria: .removed) {
                 model.prepareForHide()
                 model.musicVisible = false
+                updateLyricPresentation()
             } completion: { [weak self] in
                 guard let self, self.presenceGeneration == generation else { return }
                 self.panel.orderOut(nil)
@@ -781,15 +888,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let notchGap = screen.auxiliaryTopLeftArea.flatMap { left in
             screen.auxiliaryTopRightArea.map { $0.minX - left.maxX }
         }
-        let layout = NotchLayout(reservedTop: reservedTop, menuBarInset: menuBarInset, notchGap: notchGap)
+        let layout = NotchLayout(reservedTop: reservedTop, menuBarInset: menuBarInset,
+                                 notchGap: notchGap, screenWidth: screen.frame.width)
         if model.layout != layout { model.layout = layout }
-        panel.setFrame(NotchLayout.panelFrame(on: screen.frame), display: true)
+        updateLyricPresentation()
+        panel.setFrame(NotchLayout.panelFrame(on: screen.frame, layout: layout), display: true)
         // Record geometry only so the physical top-edge invariant can be checked.
         let line = "screen=\(screen.frame) visible=\(screen.visibleFrame) panel=\(panel.frame) safeTop=\(screen.safeAreaInsets.top) menuBarInset=\(menuBarInset) compactHeight=\(model.layout.topHeight)\n"
         try? line.write(to: FileManager.default.temporaryDirectory.appendingPathComponent("nooklab-geometry.txt"), atomically: true, encoding: .utf8)
     }
     var interactionRect: NSRect {
-        model.layout.interactionRect(in: panel.frame, expanded: model.expanded, hovering: model.hovering)
+        model.layout.interactionRect(in: panel.frame, expanded: model.expanded, hovering: model.hovering, lyrics: model.showsLyrics)
     }
     private func openOutputPicker(at screenPoint: NSPoint) -> Bool {
         guard model.acceptsInteraction, model.expanded, !model.outputPickerPresented,
@@ -818,7 +927,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     }
     func scroll(_ event: NSEvent) {
-        guard model.expanded else { return }
+        guard model.expanded else { compactSwipe(event); return }
         if !event.momentumPhase.isEmpty { return }
         if event.phase == .began { totalX = 0; totalY = 0 }
         totalX += event.scrollingDeltaX; totalY += event.scrollingDeltaY
@@ -835,6 +944,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         gestureEnd = work
         DispatchQueue.main.asyncAfter(deadline: .now() + (event.phase == .ended ? 0 : 0.16), execute: work)
     }
+    private func updateLyricPresentation() {
+        media.lyrics.setPresentation(width: model.wantsLyrics ? model.layout.lyricWidth : 0,
+                                     visible: model.musicVisible && !model.expanded)
+    }
+    private func compactSwipe(_ event: NSEvent) {
+        guard event.momentumPhase.isEmpty, model.layout.lyricWidth > 0 else { return }
+        compactSwipeEnd?.cancel()
+        if event.phase == .began || event.phase == .cancelled {
+            compactScrollX = 0
+            compactScrollY = 0
+        }
+        guard event.phase != .cancelled else { return }
+        compactScrollX += event.scrollingDeltaX
+        compactScrollY += event.scrollingDeltaY
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let x = self.compactScrollX
+            let y = self.compactScrollY
+            self.compactScrollX = 0
+            self.compactScrollY = 0
+            guard !self.model.expanded, abs(x) > 36, abs(x) > abs(y) * 1.3 else { return }
+            self.lyricsSettings.isEnabled = x < 0
+        }
+        compactSwipeEnd = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + (event.phase == .ended ? 0 : 0.16), execute: work)
+    }
     @objc func expand() { dismissedUntilExit = false; model.open() }
     @objc func collapse() { dismissedUntilExit = true; model.hover(false); model.close(force: true); panel.invalidateShadow() }
     @objc func togglePin() { model.pinned.toggle(); if model.pinned { model.open() } else { model.scheduleClose() } }
@@ -842,9 +977,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func quit() { NSApp.terminate(nil) }
     func applicationWillTerminate(_ notification: Notification) {
         appearanceSubscription?.cancel()
+        menuBarTextSubscription?.cancel()
         panelStyleSubscription?.cancel()
         menuBarAppearance.stop()
         presenceSubscription?.cancel()
+        lyricsSubscription?.cancel()
+        lyricsSettingsSubscription?.cancel()
         media.stop(); mouseTimer?.invalidate(); focusRelease?.cancel()
         if let monitor { NSEvent.removeMonitor(monitor) }
         if let globalClickMonitor { NSEvent.removeMonitor(globalClickMonitor) }

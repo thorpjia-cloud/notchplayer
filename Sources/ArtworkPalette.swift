@@ -30,7 +30,7 @@ enum ArtworkPalette {
         }
     }
 
-    struct WaveformGradient: Equatable {
+    struct WaveformGradient: Hashable {
         static let opacity = 0.98
         let top: NSColor
         let bottom: NSColor

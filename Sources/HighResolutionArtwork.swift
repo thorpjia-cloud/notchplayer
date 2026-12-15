@@ -67,8 +67,9 @@ final class HighResolutionArtwork {
         return error / Double(16 * 16 * 3 * 255) < 0.065
     }
     static func sources(track: ArtworkState.Track, duration: Double, database: URL? = nil) -> [URL] {
-        let albums = matchingAlbums(track: track, duration: duration, database: database, verifyIdentity: false)
-        let urls = (albums ?? []).compactMap { album -> URL? in
+        let matches = matchingTracks(track: track, duration: duration, database: database, verifyIdentity: false)
+        let albums = (matches ?? []).compactMap { $0["album"] as? [String: Any] }
+        let urls = albums.compactMap { album -> URL? in
             guard let raw = album["picUrl"] as? String, var components = URLComponents(string: raw) else { return nil }
             components.scheme = "https"; components.query = "param=600y600"; components.fragment = nil
             guard let url = components.url, trusted(url) else { return nil }
@@ -90,15 +91,11 @@ final class HighResolutionArtwork {
 
     static func compareAlbums(for handoff: ArtworkState.AlbumHandoff, database: URL? = nil) -> AlbumComparison {
         func albumID(for recording: ArtworkState.AlbumTrack) -> String? {
-            guard let albums = matchingAlbums(track: recording.track, duration: recording.duration,
-                                              database: database, verifyIdentity: true),
-                  !albums.isEmpty else { return nil }
-            let ids = albums.compactMap { album -> String? in
-                let id = String(describing: album["id"] ?? "")
-                return !id.isEmpty && id != "0" && id.allSatisfy(\.isNumber) ? id : nil
+            guard let matches = matchingTracks(track: recording.track, duration: recording.duration,
+                                               database: database, verifyIdentity: true) else { return nil }
+            return uniqueID(in: matches) { item in
+                (item["album"] as? [String: Any])?["id"]
             }
-            guard ids.count == albums.count, Set(ids).count == 1 else { return nil }
-            return ids.first
         }
         guard let previous = albumID(for: handoff.previous), let current = albumID(for: handoff.current) else {
             return .unverified
@@ -106,7 +103,25 @@ final class HighResolutionArtwork {
         return previous == current ? .same : .different
     }
 
-    private static func matchingAlbums(track: ArtworkState.Track, duration: Double, database: URL?,
+    static func netEaseTrackID(track: ArtworkState.Track, duration: Double) -> String? {
+        guard track.source == ArtworkState.Track.netEaseSource else { return nil }
+        if let id = track.providerTrackID { return id }
+        guard let matches = matchingTracks(track: track, duration: duration, database: nil,
+                                           verifyIdentity: true) else { return nil }
+        return uniqueID(in: matches) { $0["id"] }
+    }
+
+    private static func uniqueID(in matches: [[String: Any]], value: ([String: Any]) -> Any?) -> String? {
+        let ids = matches.compactMap { item -> String? in
+            guard let raw = value(item) else { return nil }
+            let id = String(describing: raw)
+            return !id.isEmpty && id != "0" && id.utf8.allSatisfy { (48...57).contains($0) } ? id : nil
+        }
+        guard ids.count == matches.count, Set(ids).count == 1 else { return nil }
+        return ids.first
+    }
+
+    private static func matchingTracks(track: ArtworkState.Track, duration: Double, database: URL?,
                                        verifyIdentity: Bool) -> [[String: Any]]? {
         let location = database ?? FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/com.netease.163music/Documents/storage/sqlite_storage.sqlite3")
@@ -156,7 +171,7 @@ final class HighResolutionArtwork {
                     url.scheme = "https"
                     guard let candidate = url.url, trusted(candidate) else { continue }
                 }
-                matches.append(album)
+                matches.append(item)
             }
             if verifyIdentity {
                 // A capped or interrupted scan cannot establish that the match is unique.

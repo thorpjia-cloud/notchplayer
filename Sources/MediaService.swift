@@ -5,6 +5,7 @@ final class MediaService: ObservableObject {
     let spectrum = AudioSpectrum()
     let volume = OutputVolume()
     let progress = PlaybackProgress()
+    lazy var lyrics = CompactLyrics(progress: progress)
     @Published var title = "还没有正在播放的音乐"
     @Published var artist = "在你喜欢的播放器中播放一首歌"
     @Published var album = ""
@@ -124,6 +125,7 @@ final class MediaService: ObservableObject {
         }
     }
     func stop() {
+        lyrics.update(track: nil)
         journal.mark("listener_stop")
         stopped = true
         connectionID = UUID()
@@ -155,6 +157,7 @@ final class MediaService: ObservableObject {
         }
         guard let title = value["title"] as? String, !title.isEmpty else {
             // A metadata gap is not a stopped player; keep its controls and timeline usable.
+            lyrics.update(track: nil)
             if !session.isActive { clearPlayback() }
             else {
                 artworkState.receive(value, now: ProcessInfo.processInfo.systemUptime)
@@ -186,12 +189,14 @@ final class MediaService: ObservableObject {
         artworkState.receive(value, now: ProcessInfo.processInfo.systemUptime)
         refreshArtwork()
         progress.update(elapsed: elapsed, timestamp: timestamp, rate: rate, duration: duration, playing: playing, available: available)
+        lyrics.update(track: artworkState.track, duration: duration)
         let application = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
             ?? (value["processIdentifier"] as? NSNumber).flatMap { NSRunningApplication(processIdentifier: $0.int32Value) }
         session.observe(processID: application?.processIdentifier, hasTrack: true, playing: playing)
         assign(\.sessionActive, session.isActive)
     }
     private func clearPlayback() {
+        lyrics.update(track: nil)
         assign(\.playing, false); assign(\.available, false)
         assign(\.title, "还没有正在播放的音乐"); assign(\.artist, "在你喜欢的播放器中播放一首歌")
         assign(\.album, ""); assign(\.duration, 0); resetArtwork()

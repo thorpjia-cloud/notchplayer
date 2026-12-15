@@ -21,6 +21,7 @@ enum MenuBarStyle: String, CaseIterable, Identifiable {
 final class MenuBarAppearance: ObservableObject {
     @Published private(set) var style: MenuBarStyle
     @Published private(set) var usesBlackHeader = false
+    @Published private(set) var menuBarUsesLightText = true
     private var menuBarIsDark = false
     private var wallpaperIsDark: Bool?
     private var wallpaperInput: WallpaperToneInput?
@@ -101,6 +102,8 @@ final class MenuBarAppearance: ObservableObject {
     }
 
     private func resolveStyle() {
+        let lightText = wallpaperIsDark ?? menuBarIsDark
+        if menuBarUsesLightText != lightText { menuBarUsesLightText = lightText }
         let black = style.usesBlackHeader(menuBarIsDark: menuBarIsDark, wallpaperIsDark: wallpaperIsDark)
         if usesBlackHeader != black { usesBlackHeader = black }
     }

@@ -8,22 +8,25 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let loginItem = LoginItemSettings()
     private let menuBarAppearance: MenuBarAppearance
     private let expandedPanel: ExpandedPanelSettings
+    private let lyricsSettings: CompactLyricsSettings
 
-    init(updater: AppUpdater, menuBarAppearance: MenuBarAppearance, expandedPanel: ExpandedPanelSettings) {
+    init(updater: AppUpdater, menuBarAppearance: MenuBarAppearance, expandedPanel: ExpandedPanelSettings,
+         lyricsSettings: CompactLyricsSettings) {
         self.updater = updater
         self.menuBarAppearance = menuBarAppearance
         self.expandedPanel = expandedPanel
+        self.lyricsSettings = lyricsSettings
     }
 
     func show() {
         if window == nil {
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 672),
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 704),
                                   styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
             window.title = "notchplayer 设置"
             window.isReleasedWhenClosed = false
             window.delegate = self
             window.contentView = NSHostingView(rootView: SettingsView(updater: updater, loginItem: loginItem,
-                menuBarAppearance: menuBarAppearance, expandedPanel: expandedPanel))
+                menuBarAppearance: menuBarAppearance, expandedPanel: expandedPanel, lyricsSettings: lyricsSettings))
             window.center()
             self.window = window
         }
@@ -47,6 +50,7 @@ private struct SettingsView: View {
     @ObservedObject var loginItem: LoginItemSettings
     @ObservedObject var menuBarAppearance: MenuBarAppearance
     @ObservedObject var expandedPanel: ExpandedPanelSettings
+    @ObservedObject var lyricsSettings: CompactLyricsSettings
 
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
@@ -84,6 +88,8 @@ private struct SettingsView: View {
                     Text(menuBarAppearance.detail)
                         .font(.callout).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                    Toggle("显示歌词面板", isOn: $lyricsSettings.isEnabled)
+                        .toggleStyle(.switch)
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(12)
             } label: {
                 Label("外观", systemImage: "circle.lefthalf.filled").font(.headline)
@@ -130,7 +136,7 @@ private struct SettingsView: View {
         }
         .padding(26)
         .frame(width: 520, alignment: .topLeading)
-        .frame(minHeight: 672)
+        .frame(minHeight: 704)
         .background(Color(nsColor: .windowBackgroundColor))
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             loginItem.refresh()
