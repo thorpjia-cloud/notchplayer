@@ -6,7 +6,7 @@
 
 ## 安装
 
-1. 在 Releases 下载 `notchplayer-0.2.97-macOS-universal.dmg`。
+1. 在 Releases 下载 `notchplayer-0.2.98-macOS-universal.dmg`。
 2. 打开 DMG，把 **notchplayer.app** 拖进 **Applications**，然后从“应用程序”打开。
 3. 首次播放歌曲后，封面和波形从刘海两侧浮现；鼠标移入后点击展开。暂停、切歌或切换到其他应用时保留，退出当前播放器后自动隐藏。右键面板可打开设置、检查更新、查看说明、重新连接播放器或退出。设置窗口打开时显示 Dock 图标，关闭设置后继续后台播放。
 4. 首次播放时，允许系统音频录制，让频谱反映当前歌曲的高低频。
@@ -56,7 +56,7 @@ cd notchplayer
 
 生成 `dist/notchplayer.app`，同时包含 arm64 与 x86_64。依赖源码已随仓库包含，无需初始化子模块。构建不安装应用、不修改系统权限。
 
-应用图标采用原创刘海与波形，蓝橙光痕搭配默认白底与深色黑底；波形的玻璃质感由 Icon Composer 原生渲染。分层图标源文件和设计说明见 [Resources](Resources/README.md)。
+应用图标以银色底板、顶部刘海和黑胶圆盘组成平面几何图形，使用 Apple Icon Composer 构建。分层图标源文件和设计说明见 [Resources](Resources/README.md)。
 
 媒体适配器依赖 macOS 私有 MediaRemote 接口，系统更新后可能需要适配；依赖版本和许可见 [THIRD_PARTY.md](THIRD_PARTY.md)。
 
