@@ -18,6 +18,12 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         self.lyricsSettings = lyricsSettings
     }
 
+    static func headerIcon(in bundle: Bundle) -> NSImage {
+        // An app-level icon can retain the previous artwork after an update.
+        bundle.url(forResource: "AppIcon", withExtension: "icns")
+            .flatMap { NSImage(contentsOf: $0) } ?? NSApp.applicationIconImage
+    }
+
     func show() {
         if window == nil {
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 704),
@@ -26,7 +32,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             window.isReleasedWhenClosed = false
             window.delegate = self
             window.contentView = NSHostingView(rootView: SettingsView(updater: updater, loginItem: loginItem,
-                menuBarAppearance: menuBarAppearance, expandedPanel: expandedPanel, lyricsSettings: lyricsSettings))
+                menuBarAppearance: menuBarAppearance, expandedPanel: expandedPanel, lyricsSettings: lyricsSettings,
+                appIcon: Self.headerIcon(in: .main)))
             window.center()
             self.window = window
         }
@@ -34,6 +41,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         menuBarAppearance.refresh()
         // A temporary Dock presence makes the settings window easy to find without changing background playback.
         NSApp.setActivationPolicy(.regular)
+        // Resolve the file icon again when the Dock tile is shown after an app replacement.
+        NSApp.applicationIconImage = NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -51,11 +60,12 @@ private struct SettingsView: View {
     @ObservedObject var menuBarAppearance: MenuBarAppearance
     @ObservedObject var expandedPanel: ExpandedPanelSettings
     @ObservedObject var lyricsSettings: CompactLyricsSettings
+    let appIcon: NSImage
 
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
             HStack(spacing: 14) {
-                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 60, height: 60)
+                Image(nsImage: appIcon).resizable().frame(width: 60, height: 60)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("notchplayer").font(.system(size: 22, weight: .semibold))
                     Text("版本 \(updater.currentVersion)").foregroundStyle(.secondary)
