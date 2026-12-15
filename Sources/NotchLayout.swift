@@ -6,6 +6,8 @@ struct NotchLayout: Equatable {
     static let expandedArtworkSize: CGFloat = 156
     static let compactOuterInset: CGFloat = 14
     static let compactHeaderSpacing: CGFloat = 8
+    static let compactWaveformSize = CGSize(width: 20, height: 16)
+    static let lyricHintDepth: CGFloat = 5
     private static let compactLyricInset: CGFloat = 10
     private static let compactArtworkMaximum: CGFloat = 22
     private static let hardwareClearance: CGFloat = 8
@@ -36,6 +38,18 @@ struct NotchLayout: Equatable {
         visible && lyricWidth > 0 ? lyricWidth + Self.compactLyricInset : 0
     }
 
+    func compactLyricHintRect(in panel: CGRect, hovering: Bool) -> CGRect {
+        let rightWing = (compactSize(hovering: hovering).width - hardwareWidth) / 2
+        return CGRect(x: panel.midX + hardwareWidth / 2, y: panel.maxY - topHeight,
+                      width: rightWing, height: topHeight)
+    }
+
+    func compactGlassSpan(width: CGFloat, shift: CGFloat, lyricExtension: CGFloat) -> CGFloat {
+        let rightWing = max(0, (width - hardwareWidth) / 2 - shift)
+        let exposure = min(1, max(0, lyricExtension / 48))
+        return min(width, 2 * shift + rightWing * exposure)
+    }
+
     func lyricTrailingPadding(hovering: Bool) -> CGFloat {
         // Divide the hover wing's additional six points equally around the centered lyric column.
         Self.compactLyricInset - Self.compactHeaderSpacing + (hovering ? 3 : 0)
@@ -43,6 +57,12 @@ struct NotchLayout: Equatable {
 
     var expandedSize: CGSize {
         CGSize(width: 420, height: topHeight + Self.expandedContentHeight)
+    }
+
+    func expandedArtworkRect(in panel: CGRect, horizontalInset: CGFloat, verticalInset: CGFloat) -> CGRect {
+        CGRect(x: panel.midX - expandedSize.width / 2 + horizontalInset,
+               y: panel.maxY - topHeight - verticalInset - Self.expandedArtworkSize,
+               width: Self.expandedArtworkSize, height: Self.expandedArtworkSize)
     }
 
     static func panelFrame(on screen: CGRect, layout: NotchLayout = NotchLayout()) -> CGRect {

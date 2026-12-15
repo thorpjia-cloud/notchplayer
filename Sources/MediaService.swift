@@ -19,6 +19,8 @@ final class MediaService: ObservableObject {
     init(highResolutionArtwork: HighResolutionArtwork = HighResolutionArtwork()) { self.highResolutionArtwork = highResolutionArtwork }
     private var artworkToken: String?
     private var artworkState = ArtworkState()
+    var artworkGeneration: UUID { artworkState.generation }
+    var resolvedTrackArtwork: NSImage? { artworkState.artwork == nil ? nil : artwork }
     private var artworkExpiry: DispatchWorkItem?
     private var journalDeadline: TimeInterval?
     private var journalTimer = 0

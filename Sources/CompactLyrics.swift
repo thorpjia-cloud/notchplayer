@@ -134,6 +134,7 @@ final class CompactLyricsSettings: ObservableObject {
 
 final class CompactLyrics: ObservableObject {
     @Published private(set) var ready = false
+    @Published private(set) var canHint = false
     @Published private(set) var line = LyricPhrase.empty
 
     private struct TimedPhrase {
@@ -156,6 +157,7 @@ final class CompactLyrics: ObservableObject {
 
     private let progress: PlaybackProgress
     private var track: ArtworkState.AlbumTrack?
+    private var lastAvailability: (track: ArtworkState.AlbumTrack, hasLyrics: Bool)?
     private var nextLookup = Date.distantPast
     private var width: CGFloat = 0
     private var visible = false
@@ -185,14 +187,25 @@ final class CompactLyrics: ObservableObject {
         }
         if self.track != candidate {
             self.track = candidate
+            updateHint()
             request?.cancel()
             request = nil
             nextLookup = .distantPast
+            if line != .empty { line = .empty }
             setCues([])
         } else {
             refresh()
         }
         if cues.isEmpty { load() }
+    }
+
+    private func updateHint() {
+        let available = track.map { candidate in
+            if let lastAvailability, lastAvailability.track == candidate { return lastAvailability.hasLyrics }
+            if let id = candidate.track.providerTrackID, let saved = cache[id] { return !saved.isEmpty }
+            return true
+        } ?? false
+        if canHint != available { canHint = available }
     }
 
     private func load() {
@@ -228,6 +241,8 @@ final class CompactLyrics: ObservableObject {
         }
         if cache[id] == nil && cache.count >= 24 { cache.removeAll(keepingCapacity: true) }
         cache[id] = result
+        if let track { lastAvailability = (track, !result.isEmpty) }
+        updateHint()
         nextLookup = result.isEmpty ? .distantFuture : .distantPast
         setCues(width > 0 ? split(result) : [])
     }
@@ -257,7 +272,8 @@ final class CompactLyrics: ObservableObject {
         timer?.invalidate()
         timer = nil
         guard visible, !cues.isEmpty else {
-            if !ready && line != .empty { line = .empty }
+            // Keep the last phrase in the outgoing view while the wing closes. Scheduling is stopped.
+            if width > 0 && !ready && line != .empty { line = .empty }
             return
         }
         let position = progress.position(at: Date())

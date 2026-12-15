@@ -9,6 +9,9 @@ enum NotchCorners {
     static let expandedRadius: CGFloat = 28
     static let contentInset: CGFloat = 10
     static let contentRadius = max(0, expandedRadius - contentInset)
+    static func expandedContentInset(topHeight: CGFloat) -> CGFloat {
+        topRadius * topHeight / 32 + contentInset
+    }
     static func bottomRadius(height: CGFloat, compactHeight: CGFloat) -> CGFloat {
         let p = min(1, max(0, (height - compactHeight) / NotchLayout.expandedContentHeight))
         return radius * compactHeight / 32 + (expandedRadius - radius * compactHeight / 32) * p

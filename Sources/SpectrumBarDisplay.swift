@@ -3,7 +3,7 @@ import SwiftUI
 struct SpectrumBarDisplay: View {
     let levels: [CGFloat]
     let gradients: [ArtworkPalette.WaveformGradient]
-    var needsDarkRim = false
+    var darkRim: Double = 0
 
     private static let barWidth: CGFloat = 2.25
     private static let barSpacing: CGFloat = 1.25
@@ -33,8 +33,8 @@ struct SpectrumBarDisplay: View {
                          startPoint: CGPoint(x: rect.midX, y: rect.minY),
                          endPoint: CGPoint(x: rect.midX, y: rect.maxY)))
                 bar.opacity = 1
-                if needsDarkRim {
-                    context.stroke(Capsule().path(in: rect), with: .color(.black.opacity(0.5)), lineWidth: 0.45)
+                if darkRim > 0 {
+                    context.stroke(Capsule().path(in: rect), with: .color(.black.opacity(0.5 * darkRim)), lineWidth: 0.45)
                 }
                 bar.stroke(Capsule().inset(by: 0.1).path(in: rect), with: .linearGradient(Self.rim,
                            startPoint: CGPoint(x: rect.minX, y: rect.midY),

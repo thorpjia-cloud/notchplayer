@@ -2,6 +2,11 @@ import Foundation
 import simd
 
 enum GlassMotion {
+    static func expandedSurfaceReveal(progress: CGFloat) -> Double {
+        let t = Double(min(1, max(0, (progress - 0.08) / 0.80)))
+        return t * t * (3 - 2 * t)
+    }
+
     static func contentReveal(progress: CGFloat) -> CGFloat {
         let t = min(1, max(0, (progress - 0.32) / 0.58))
         return t * t * (3 - 2 * t)
