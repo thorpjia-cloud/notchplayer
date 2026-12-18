@@ -1,10 +1,10 @@
 # notchplayer 安装包与回退
 
-## 当前版本：0.2.104
+## 当前版本：0.2.105
 
-推荐下载 [GitHub Releases 最新版](https://github.com/thorpjia-cloud/notchplayer/releases/latest) 中的 **notchplayer-0.2.104-macOS-arm64.dmg**，打开后把应用拖入 Applications。
+推荐下载 [GitHub Releases 最新版](https://github.com/thorpjia-cloud/notchplayer/releases/latest) 中的 **notchplayer-0.2.105-macOS-arm64.dmg**，打开后把应用拖入 Applications。
 
-也提供 `notchplayer-0.2.104-macOS-arm64.zip`，解压后手动放入“应用程序”。两种安装包使用同一份本地签名应用，仅支持 Apple Silicon（arm64）。Intel Mac 最后公开版本为 0.2.102，原安装包可从对应 Release 下载。免费包未经过苹果公证，首次可能需要按 [Apple 官方步骤](https://support.apple.com/102445) 点击“仍要打开”，并允许系统音频录制。
+也提供 `notchplayer-0.2.105-macOS-arm64.zip`，解压后手动放入“应用程序”。两种安装包使用同一份本地签名应用，仅支持 Apple Silicon（arm64）。Intel Mac 最后公开版本为 0.2.102，原安装包可从对应 Release 下载。免费包未经过苹果公证，首次可能需要按 [Apple 官方步骤](https://support.apple.com/102445) 点击“仍要打开”，并允许系统音频录制。
 
 历史安装包、校验值与版本标签保留。0.2.103 是已提交标签的通用构建留档，没有发布 GitHub Release。0.2.104 为 B 方案的正式 Apple Silicon 版本。
 

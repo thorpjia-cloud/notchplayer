@@ -103,26 +103,43 @@ final class HighResolutionArtwork {
         return previous == current ? .same : .different
     }
 
-    static func netEaseTrackID(track: ArtworkState.Track, duration: Double) -> String? {
+    static func netEaseTrackID(track: ArtworkState.Track, duration: Double, database: URL? = nil) -> String? {
         guard track.source == ArtworkState.Track.netEaseSource else { return nil }
         if let id = track.providerTrackID { return id }
-        guard let matches = matchingTracks(track: track, duration: duration, database: nil,
-                                           verifyIdentity: true) else { return nil }
-        return uniqueID(in: matches) { $0["id"] }
+        guard let matches = matchingTracks(track: track, duration: duration, database: database,
+                                           verifyIdentity: true, allowPrimaryArtistForLyrics: true) else { return nil }
+        let exactArtist = matches.filter {
+            ($0["artists"] as? [[String: Any]])?.compactMap { $0["name"] as? String }.joined(separator: "/") == track.artist
+        }
+        // NetEase sometimes reports just the lead artist for a collaboration. The
+        // relaxed candidates already require the exact reported album and lead artist.
+        if exactArtist.isEmpty { return uniqueID(in: matches) { $0["id"] } }
+        guard let ids = validatedIDs(in: exactArtist, value: { $0["id"] }), let first = ids.first else { return nil }
+        if Set(ids).count == 1 { return first }
+
+        // The same recording can appear on several releases. Use an explicit album
+        // only to break a tie between already verified recordings.
+        guard !track.album.isEmpty else { return nil }
+        let sameAlbum = exactArtist.filter { ($0["album"] as? [String: Any])?["name"] as? String == track.album }
+        return uniqueID(in: sameAlbum) { $0["id"] }
     }
 
     private static func uniqueID(in matches: [[String: Any]], value: ([String: Any]) -> Any?) -> String? {
+        guard let ids = validatedIDs(in: matches, value: value), Set(ids).count == 1 else { return nil }
+        return ids.first
+    }
+
+    private static func validatedIDs(in matches: [[String: Any]], value: ([String: Any]) -> Any?) -> [String]? {
         let ids = matches.compactMap { item -> String? in
             guard let raw = value(item) else { return nil }
             let id = String(describing: raw)
             return !id.isEmpty && id != "0" && id.utf8.allSatisfy { (48...57).contains($0) } ? id : nil
         }
-        guard ids.count == matches.count, Set(ids).count == 1 else { return nil }
-        return ids.first
+        return ids.count == matches.count ? ids : nil
     }
 
     private static func matchingTracks(track: ArtworkState.Track, duration: Double, database: URL?,
-                                       verifyIdentity: Bool) -> [[String: Any]]? {
+                                       verifyIdentity: Bool, allowPrimaryArtistForLyrics: Bool = false) -> [[String: Any]]? {
         let location = database ?? FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/com.netease.163music/Documents/storage/sqlite_storage.sqlite3")
         var db: OpaquePointer?
@@ -161,9 +178,14 @@ final class HighResolutionArtwork {
                       item["name"] as? String == track.title,
                       let album = item["album"] as? [String: Any],
                       let artists = item["artists"] as? [[String: Any]],
-                      artists.compactMap({ $0["name"] as? String }).joined(separator: "/") == track.artist,
                       let milliseconds = item["duration"] as? NSNumber,
                       duration <= 0 || abs(milliseconds.doubleValue / 1000 - duration) < 2 else { continue }
+                let names = artists.compactMap { $0["name"] as? String }
+                let exactArtist = names.joined(separator: "/") == track.artist
+                let primaryArtist = allowPrimaryArtistForLyrics && !track.album.isEmpty
+                    && album["name"] as? String == track.album
+                    && names.count == artists.count && names.count > 1 && names.first == track.artist
+                guard exactArtist || primaryArtist else { continue }
                 if let trackID, String(describing: item["id"] ?? "") != trackID { continue }
                 if !verifyIdentity {
                     guard !track.album.isEmpty, album["name"] as? String == track.album,
