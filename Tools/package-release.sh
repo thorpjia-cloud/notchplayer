@@ -4,7 +4,9 @@ cd "${0:A:h:h}"
 zsh Tools/prepare-sparkle.sh
 APP_PATH="$PWD/dist/notchplayer.app"
 VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Contents/Info.plist")
-PACKAGE="notchplayer-$VERSION-macOS-universal"
+PACKAGE="notchplayer-$VERSION-macOS-arm64"
+[[ "$(xcrun lipo -archs "$APP_PATH/Contents/MacOS/notchplayer")" == arm64 ]]
+[[ "$(xcrun lipo -archs "$APP_PATH/Contents/Resources/MediaRemoteAdapter.framework/MediaRemoteAdapter")" == arm64 ]]
 RELEASE_STAGE=$(mktemp -d "${TMPDIR:-/tmp/}notchplayer-release.XXXXXX")
 mkdir -p "$RELEASE_STAGE/dmg" "$RELEASE_STAGE/feed"
 # A clean staging folder prevents Desktop sync metadata from invalidating the signature.
@@ -20,6 +22,15 @@ hdiutil verify -quiet "$RELEASE_STAGE/$PACKAGE.dmg"
 if git ls-files --error-unmatch Releases/appcast.xml >/dev/null 2>&1; then cp Releases/appcast.xml "$RELEASE_STAGE/feed/appcast.xml"; fi
 if [[ -f "Releases/v$VERSION.md" ]]; then cp "Releases/v$VERSION.md" "$RELEASE_STAGE/feed/$PACKAGE.md"; fi
 .build/Sparkle/bin/generate_appcast --account thorpjia-cloud.notchplayer --maximum-deltas 0 --maximum-versions 0 --embed-release-notes --download-url-prefix "https://github.com/thorpjia-cloud/notchplayer/releases/download/v$VERSION/" "$RELEASE_STAGE/feed"
+# Sparkle 2.9+ filters arm64 requirements on Intel Macs before downloading an update.
+python3 - "$RELEASE_STAGE/feed/appcast.xml" "$VERSION" <<'PYTHON'
+import sys
+import xml.etree.ElementTree as ET
+ns = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
+item = ET.parse(sys.argv[1]).getroot().find("channel/item")
+if item.findtext(ns + "shortVersionString") != sys.argv[2] or item.findtext(ns + "hardwareRequirements") != "arm64":
+    raise SystemExit("The newest update must explicitly require Apple Silicon.")
+PYTHON
 # Published packages and tags are immutable; a new build must use a new version.
 for EXT in zip dmg; do
   DEST="Releases/$PACKAGE.$EXT"

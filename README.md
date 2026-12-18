@@ -6,7 +6,7 @@
 
 ## 安装
 
-1. 在 Releases 下载 `notchplayer-0.2.103-macOS-universal.dmg`。
+1. 在 Releases 下载 `notchplayer-0.2.104-macOS-arm64.dmg`。
 2. 打开 DMG，把 **notchplayer.app** 拖进 **Applications**，然后从“应用程序”打开。
 3. 首次播放歌曲后，封面和波形从刘海两侧浮现；鼠标移入后点击展开。暂停、切歌或切换到其他应用时保留，退出当前播放器后自动隐藏。右键面板可打开设置、检查更新、查看说明、重新连接播放器或退出。设置窗口打开时显示 Dock 图标，关闭设置后继续后台播放。
 4. 首次播放时，允许系统音频录制，让频谱反映当前歌曲的高低频。
@@ -22,7 +22,7 @@
 | 项目 | 支持情况 |
 | --- | --- |
 | 系统 | macOS 14+；实时频谱需要 macOS 14.2+ |
-| 芯片 | Apple Silicon / Intel 通用包；实机验证使用 Apple Silicon，Intel 分支另做 Rosetta 启动检查 |
+| 芯片 | Apple Silicon（arm64）；Intel Mac 可保留使用 0.2.102 |
 | 原生 Liquid Glass | macOS 26+；旧系统使用兼容玻璃背景 |
 | Apple Music | 已验证播放与控制 |
 | 网易云音乐 | 已验证 3.1.13，需开启下面的选项 |
@@ -42,7 +42,7 @@
 
 在“设置 → 软件更新”中勾选 **自动检查更新**，应用会每天检查 GitHub 上的正式版本，发现更新后直接下载。下载并校验完成后，点击 **重启并更新**，由应用完成替换和重新启动。也可随时点击 **检查更新**；关闭勾选后仍支持手动检查。
 
-更新使用 Sparkle，更新列表与安装包均进行 Ed25519 签名校验。0.2.66 及更早版本需要手动安装一次新版，之后即可在应用内更新。卸载时退出后把应用移到废纸篓。
+更新使用 Sparkle，更新列表与安装包均进行 Ed25519 签名校验。自 0.2.104 起，更新仅面向 Apple Silicon，Intel Mac 的最后公开版本为 0.2.102。0.2.66 及更早版本需要手动安装一次新版，之后即可在应用内更新。卸载时退出后把应用移到废纸篓。
 
 每个发布版本均保留源码提交、不可变版本标签、应用包和 SHA-256 校验值。可从 [版本标签](https://github.com/thorpjia-cloud/notchplayer/tags) 或 Releases 下载旧版；校验与源码恢复见 [Releases/README.md](Releases/README.md)。
 
@@ -56,7 +56,7 @@ cd notchplayer
 ./build.sh
 ```
 
-生成 `dist/notchplayer.app`，同时包含 arm64 与 x86_64。依赖源码已随仓库包含，无需初始化子模块。构建不安装应用、不修改系统权限。
+生成 `dist/notchplayer.app`，仅包含 arm64 架构。依赖源码已随仓库包含，无需初始化子模块。构建不安装应用、不修改系统权限。
 
 应用图标以银色底板、顶部刘海和黑胶圆盘组成平面几何图形，使用 Apple Icon Composer 构建。分层图标源文件和设计说明见 [Resources](Resources/README.md)。
 

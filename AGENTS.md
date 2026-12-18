@@ -11,8 +11,8 @@
 
 ## 版本与可恢复文件
 
-- 每轮通过验证的应用改动递增版本号，保持 `build.sh`、README 和应用版本一致；当前基线为 `0.2.103`。纯文档或项目管理规则修改保留提交记录即可，不必增加应用版本。
-- 为每个应用版本记录改动和实际验证结果，并制作 `Releases/notchplayer-<版本>-macOS-universal.zip（早期版本为 arm64 包）`，保留已签名的应用。
+- 每轮通过验证的应用改动递增版本号，保持 `build.sh`、README 和应用版本一致；当前基线为 `0.2.104`。纯文档或项目管理规则修改保留提交记录即可，不必增加应用版本。
+- 自 0.2.104 起仅发布 Apple Silicon（arm64），构建主应用和媒体适配器为 arm64，并制作 `Releases/notchplayer-<版本>-macOS-arm64.zip` 和对应 DMG，保留已签名的应用与历史通用包。
 - 在 `Releases/SHA256SUMS` 中追加对应校验值，并更新恢复说明；保留既有版本的压缩包及校验值，不覆盖或删除历史包。
 - 提交源码、依赖变更、版本说明及恢复包，创建不可变的 annotated tag `v<版本>`，让标签指向对应的版本提交。
 - 推送前获取远端状态，保留远端已有工作；推送完成后核对远端分支与本地提交一致，应用发布还需核对版本标签指向。
@@ -24,7 +24,7 @@
 - `local.nooklab.prototype` 是沿用的应用权限身份，不因名称或目录调整而更改。
 - 本地 `Backups/` 和 `dist/` 不纳入 Git；远端恢复材料使用 `Releases/`。
 
-- 0.2.67 起使用 Sparkle 更新。应用版本及 `CFBundleVersion` 均需递增；使用 `Tools/package-release.sh` 生成签名更新列表。GitHub Release 必须同时上传 `appcast.xml` 和对应 ZIP，附件就绪后再发布为 Latest；签名私钥留在钥匙串，禁止提交。
+- 0.2.67 起使用 Sparkle 更新。应用版本及 `CFBundleVersion` 均需递增；使用 `Tools/package-release.sh` 生成签名更新列表。Apple Silicon 更新条目必须明确包含 `sparkle:hardwareRequirements=arm64`，保留已发布的兼容版本条目供旧 Intel 用户使用。GitHub Release 必须同时上传 `appcast.xml` 和对应 ZIP，附件就绪后再发布为 Latest；签名私钥留在钥匙串，禁止提交。
 
 ## Agent skills
 

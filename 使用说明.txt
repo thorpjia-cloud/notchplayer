@@ -1,4 +1,4 @@
-notchplayer — 免费试用版 0.2.103
+notchplayer — 免费试用版 0.2.104
 
 安装
 1. 打开 notchplayer 的 DMG，把 notchplayer.app 拖入 Applications（应用程序）。
@@ -12,7 +12,7 @@ notchplayer — 免费试用版 0.2.103
 
 要求
 - macOS 14 或更新；真实频谱需要 macOS 14.2 或更新。
-- Apple Silicon 和 Intel 的通用安装包；当前已在 Apple Silicon Mac 实机验证，Intel 分支通过 Rosetta 启动检查，未在 Intel 实机验证。
+- Apple Silicon（arm64）；Intel Mac 可继续使用最后公开的通用版本 0.2.102。
 - 原生 Liquid Glass 需要 macOS 26 或更新；旧系统使用兼容玻璃效果。
 
 播放
