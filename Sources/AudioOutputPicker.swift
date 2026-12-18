@@ -72,20 +72,19 @@ enum SystemAudioOutput {
     }
 }
 
-// Center the symbol and the truncated name as one unit; imageLeading alone anchors
-// the image to the left edge while reserving the remaining width for the title.
-private final class CenteredOutputButtonCell: NSButtonCell {
+// Keep the device icon at the left while the title yields room to the volume slider.
+private final class OutputButtonCell: NSButtonCell {
+    var titleOpacity: CGFloat = 1
+
     private func contentRects(_ bounds: NSRect) -> (image: NSRect, title: NSRect) {
         let icon: CGFloat = 13
-        let gap: CGFloat = title.isEmpty ? 0 : 7
+        let x = bounds.minX + 12
+        let titleX = x + icon + 7
         let font = self.font ?? .systemFont(ofSize: 10, weight: .medium)
-        let textSize = (title as NSString).size(withAttributes: [.font: font])
-        let textWidth = min(ceil(textSize.width), max(0, bounds.width - 24 - icon - gap))
-        let width = icon + gap + textWidth
-        let x = bounds.midX - width / 2
+        let textHeight = ceil((title as NSString).size(withAttributes: [.font: font]).height)
         return (NSRect(x: x, y: bounds.midY - icon / 2, width: icon, height: icon),
-                NSRect(x: x + icon + gap, y: bounds.midY - ceil(textSize.height) / 2,
-                       width: textWidth, height: ceil(textSize.height)))
+                NSRect(x: titleX, y: bounds.midY - textHeight / 2,
+                       width: max(0, bounds.maxX - titleX - 5), height: textHeight))
     }
 
     override func imageRect(forBounds rect: NSRect) -> NSRect { contentRects(rect).image }
@@ -104,65 +103,248 @@ private final class CenteredOutputButtonCell: NSButtonCell {
             symbol.draw(in: imageRect, from: .zero, operation: .sourceOver,
                         fraction: opacity, respectFlipped: true, hints: nil)
         }
+        guard titleOpacity > 0, rects.title.width > 0 else { return }
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = .byTruncatingTail
         (title as NSString).draw(in: rects.title, withAttributes: [
             .font: font ?? .systemFont(ofSize: 10, weight: .medium),
-            .foregroundColor: tint.withAlphaComponent(tint.alphaComponent * opacity),
+            .foregroundColor: tint.withAlphaComponent(tint.alphaComponent * opacity * titleOpacity),
             .paragraphStyle: paragraph
         ])
     }
 }
 
-// This button draws its own symbol and title, so appearance changes must invalidate that drawing.
-private final class CenteredOutputButton: NSButton {
+private final class OutputButton: NSButton {
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         needsDisplay = true
     }
 }
 
+struct AudioOutputStripGeometry {
+    let device: CGRect
+    let divider: CGRect
+    let speaker: CGRect
+    let slider: CGRect
+    let volumeRegion: CGRect
+
+    init(bounds: CGRect, progress: CGFloat) {
+        let normalWidth = floor(bounds.width * 0.49)
+        let deviceWidth = normalWidth + (36 - normalWidth) * progress
+        let dividerX = bounds.minX + deviceWidth
+        let speakerX = dividerX + 9
+        let sliderX = speakerX + 14 + 5
+        device = CGRect(x: bounds.minX, y: bounds.minY, width: deviceWidth, height: bounds.height)
+        divider = CGRect(x: dividerX, y: bounds.midY - 9, width: 1, height: 18)
+        speaker = CGRect(x: speakerX, y: bounds.midY - 7, width: 14, height: 14)
+        slider = CGRect(x: sliderX, y: bounds.midY - 10,
+                        width: max(0, bounds.maxX - 10 - sliderX), height: 20)
+        volumeRegion = CGRect(x: dividerX + 1, y: bounds.minY,
+                              width: max(0, bounds.maxX - dividerX - 1), height: bounds.height)
+    }
+}
+
+private final class TrackingVolumeSlider: NSSlider {
+    var editingChanged: (Bool) -> Void = { _ in }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        // Freeze the actual AppKit frame before NSSlider maps a click to a value.
+        editingChanged(true)
+        defer { editingChanged(false) }
+        super.mouseDown(with: event)
+    }
+}
+
+final class AudioOutputStripView: NSView {
+    let deviceButton: NSButton
+    private let divider = NSBox()
+    private let speaker = NSImageView()
+    private let slider = TrackingVolumeSlider()
+    private let buttonCell = OutputButtonCell(imageCell: NSImage(systemSymbolName: "airplayaudio", accessibilityDescription: nil))
+    private var geometry: AudioOutputStripGeometry { .init(bounds: bounds, progress: progress) }
+    private var progress: CGFloat = 0
+    private var targetProgress: CGFloat = 0
+    private var timer: Timer?
+    private var dragging = false
+    private var active = false
+    private var menuPresented = false
+    var editingChanged: (Bool) -> Void = { _ in }
+
+    init(target: AnyObject, deviceAction: Selector, volumeAction: Selector) {
+        let icon = NSImage(systemSymbolName: "airplayaudio", accessibilityDescription: "播放设备")!
+        deviceButton = OutputButton(image: icon, target: target, action: deviceAction)
+        super.init(frame: .zero)
+        deviceButton.cell = buttonCell
+        deviceButton.target = target
+        deviceButton.action = deviceAction
+        deviceButton.isBordered = false
+        deviceButton.bezelStyle = .inline
+        deviceButton.imagePosition = .imageLeading
+        deviceButton.contentTintColor = .labelColor
+        deviceButton.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
+        deviceButton.setAccessibilityIdentifier("audio-output-picker")
+
+        divider.boxType = .custom
+        divider.borderWidth = 0
+        divider.fillColor = .separatorColor
+        divider.setAccessibilityElement(false)
+        speaker.imageScaling = .scaleProportionallyDown
+        speaker.contentTintColor = .secondaryLabelColor
+        speaker.setAccessibilityElement(false)
+        slider.minValue = 0
+        slider.maxValue = 1
+        slider.isContinuous = true
+        slider.controlSize = .mini
+        slider.target = target
+        slider.action = volumeAction
+        slider.setAccessibilityLabel("系统输出音量")
+        slider.setAccessibilityIdentifier("audio-output-volume")
+        if #available(macOS 26.0, *) { slider.tintProminence = .none }
+
+        addSubview(deviceButton)
+        addSubview(divider)
+        addSubview(speaker)
+        addSubview(slider)
+        slider.editingChanged = { [weak self] editing in
+            guard let self else { return }
+            self.dragging = editing
+            if editing {
+                self.stopAnimation()
+            }
+            self.editingChanged(editing)
+            // Reconsider the pointer only after native tracking releases the slider.
+            if !editing { self.refreshHover() }
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        applyGeometry()
+    }
+
+    override func layout() {
+        super.layout()
+        applyGeometry()
+    }
+
+    private func applyGeometry() {
+        let layout = geometry
+        deviceButton.frame = layout.device
+        divider.frame = layout.divider
+        speaker.frame = layout.speaker
+        slider.frame = layout.slider
+        buttonCell.titleOpacity = max(0, 1 - 2 * progress)
+        deviceButton.needsDisplay = true
+    }
+
+    func update(volume: OutputVolume, isDark: Bool, expanded: Bool, menuPresented: Bool) {
+        active = expanded
+        if !expanded {
+            stopAnimation()
+            progress = 0
+            applyGeometry()
+        }
+        if menuPresented && !self.menuPresented { stopAnimation() }
+        self.menuPresented = menuPresented
+        if deviceButton.title != volume.outputName { deviceButton.title = volume.outputName }
+        deviceButton.font = .systemFont(ofSize: 10, weight: isDark ? .regular : .medium)
+        deviceButton.toolTip = "播放设备：\(volume.outputName)"
+        deviceButton.setAccessibilityLabel("播放设备：\(volume.outputName)")
+        let speakerName = volume.value == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill"
+        speaker.image = NSImage(systemSymbolName: speakerName, accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 10, weight: .regular))
+        slider.trackFillColor = NSColor(white: isDark ? 0.60 : 0.35, alpha: 1)
+        slider.isEnabled = volume.available
+        if !dragging { slider.doubleValue = volume.value }
+        slider.toolTip = volume.available ? "系统输出音量" : "当前输出设备不支持系统音量调整"
+    }
+
+    private func refreshHover() {
+        guard active, !menuPresented else { return }
+        updateHover(at: NSEvent.mouseLocation)
+    }
+
+    func updateHover(at screenPoint: NSPoint) {
+        guard active, !dragging, !menuPresented, let window else { return }
+        let point = convert(window.convertPoint(fromScreen: screenPoint), from: nil)
+        // The currently drawn volume region includes the new space as it opens.
+        let hovered = slider.isEnabled && geometry.volumeRegion.contains(point)
+        animate(to: hovered ? 1 : 0)
+    }
+
+    private func stopAnimation() {
+        timer?.invalidate()
+        timer = nil
+        targetProgress = progress
+    }
+
+    private func animate(to target: CGFloat) {
+        guard target != targetProgress || (timer == nil && progress != target) else { return }
+        stopAnimation()
+        targetProgress = target
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            progress = target
+            applyGeometry()
+            return
+        }
+        let start = ProcessInfo.processInfo.systemUptime
+        let from = progress
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            let t = min(1, (ProcessInfo.processInfo.systemUptime - start) / 0.20)
+            let eased = t * t * (3 - 2 * t)
+            self.progress = from + (target - from) * eased
+            self.applyGeometry()
+            if t == 1 {
+                timer.invalidate()
+                self.timer = nil
+            }
+        }
+        self.timer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    deinit { timer?.invalidate() }
+}
+
 struct AudioOutputPicker: NSViewRepresentable {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var volume: OutputVolume
+    var expanded: Bool
+    var menuPresented: Bool
     var presentationChanged: (Bool) -> Void
-    var buttonReady: (NSButton) -> Void
-    var showsName = false
+    var editingChanged: (Bool) -> Void
+    var stripReady: (AudioOutputStripView) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    func makeNSView(context: Context) -> NSButton {
-        let button = CenteredOutputButton(image: NSImage(systemSymbolName: "airplayaudio", accessibilityDescription: "播放设备")!,
-                              target: context.coordinator, action: #selector(Coordinator.showDevices(_:)))
-        button.cell = CenteredOutputButtonCell(imageCell: NSImage(systemSymbolName: "airplayaudio", accessibilityDescription: nil))
-        button.target = context.coordinator
-        button.action = #selector(Coordinator.showDevices(_:))
-        button.isBordered = false
-        button.bezelStyle = .inline
-        button.imagePosition = .imageOnly
-        button.contentTintColor = .labelColor
-        button.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
-        button.setAccessibilityIdentifier("audio-output-picker")
-        buttonReady(button)
-        updateNSView(button, context: context)
-        return button
+    func makeNSView(context: Context) -> AudioOutputStripView {
+        let strip = AudioOutputStripView(target: context.coordinator,
+                                         deviceAction: #selector(Coordinator.showDevices(_:)),
+                                         volumeAction: #selector(Coordinator.changeVolume(_:)))
+        stripReady(strip)
+        updateNSView(strip, context: context)
+        return strip
     }
 
-    func updateNSView(_ button: NSButton, context: Context) {
+    func updateNSView(_ strip: AudioOutputStripView, context: Context) {
         context.coordinator.volume = volume
         context.coordinator.presentationChanged = presentationChanged
-        button.title = showsName ? volume.outputName : ""
-        button.imagePosition = showsName ? .imageLeading : .imageOnly
-        button.font = .systemFont(ofSize: 10, weight: showsName && colorScheme == .dark ? .regular : .medium)
-        button.lineBreakMode = .byTruncatingTail
-        button.toolTip = "播放设备：\(volume.outputName)"
-        button.setAccessibilityLabel("播放设备：\(volume.outputName)")
+        strip.editingChanged = editingChanged
+        strip.update(volume: volume, isDark: colorScheme == .dark, expanded: expanded, menuPresented: menuPresented)
     }
 
     final class Coordinator: NSObject {
         weak var volume: OutputVolume?
         var presentationChanged: (Bool) -> Void = { _ in }
         private var selectionError: OSStatus?
+
+        @objc func changeVolume(_ slider: NSSlider) {
+            volume?.set(slider.doubleValue)
+        }
 
         @objc func showDevices(_ button: NSButton) {
             // Keep the notch and its native glass active while the menu tracks outside the panel.

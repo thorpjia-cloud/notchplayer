@@ -36,6 +36,7 @@ final class NookModel: ObservableObject {
     @Published var scrubbing = false
     @Published private(set) var outputPickerPresented = false
     weak var outputPickerButton: NSButton?
+    weak var audioOutputStrip: AudioOutputStripView?
     @Published var artworkSwipeOffset: CGFloat = 0
     @Published var incomingArtworkOpacity: Double = 0
     @Published var artworkSlide: ArtworkSlide?
@@ -558,7 +559,8 @@ struct MusicView: View {
                                         showsTimes: true) { editing in
                     model.scrubbing = editing
                     if !editing { model.scheduleClose() }
-                }.frame(height: 24)
+                }.frame(height: 18)
+                Spacer(minLength: 0)
                 HStack(spacing: 14) {
                     Button(action: media.previous) {
                         Image(systemName: "backward.fill").font(.system(size: 17)).frame(width: 40, height: 30)
@@ -579,13 +581,16 @@ struct MusicView: View {
                 .disabled(!media.available)
                 .frame(maxWidth: .infinity)
                 Spacer(minLength: 0)
-                VolumeControl(volume: media.volume) { editing in
-                    model.scrubbing = editing
-                    if !editing { model.scheduleClose() }
-                }.frame(height: 16)
-                Spacer(minLength: 0)
-                AudioOutputPicker(volume: media.volume, presentationChanged: model.setOutputPickerPresented,
-                                  buttonReady: { model.outputPickerButton = $0 }, showsName: true)
+                AudioOutputPicker(volume: media.volume, expanded: model.expanded,
+                                  menuPresented: model.outputPickerPresented,
+                                  presentationChanged: model.setOutputPickerPresented,
+                                  editingChanged: { editing in
+                                      model.scrubbing = editing
+                                      if !editing { model.scheduleClose() }
+                                  }, stripReady: { strip in
+                                      model.audioOutputStrip = strip
+                                      model.outputPickerButton = strip.deviceButton
+                                  })
                     .frame(maxWidth: .infinity).frame(height: 40)
                     .background { DeviceCornerBackground(isPressed: model.outputPickerPresented) }
             }
@@ -680,52 +685,38 @@ struct PlaybackProgressControl: View {
     private var scrubbing = State<Bool>(initialValue: false)
 
     var body: some View {
-        VStack(spacing: 2) {
-        Slider(value: seekValue.projectedValue, in: 0...max(1, duration), onEditingChanged: { editing in
-            scrubbing.wrappedValue = editing
-            editingChanged(editing)
-            if !editing { seek(seekValue.wrappedValue) }
-        }).tint(accent).controlSize(.mini)
-            .environment(\.appearsActive, true)
-            .animation(.easeInOut(duration: 0.35), value: accent)
-            .disabled(!available || duration <= 0).accessibilityLabel("播放进度")
-            .onAppear { seekValue.wrappedValue = progress.position }
-            .onChange(of: progress.position) { _, value in
-                if !scrubbing.wrappedValue { seekValue.wrappedValue = value }
+        let position = scrubbing.wrappedValue ? seekValue.wrappedValue : progress.position
+        HStack(spacing: 5) {
+            if showsTimes {
+                timeLabel(MediaService.time(position), template: MediaService.time(duration), alignment: .leading)
             }
-        if showsTimes {
-            HStack {
-                Text(MediaService.time(scrubbing.wrappedValue ? seekValue.wrappedValue : progress.position))
-                Spacer()
-                Text("−" + MediaService.time(max(0, duration - (scrubbing.wrappedValue ? seekValue.wrappedValue : progress.position))))
+            Slider(value: seekValue.projectedValue, in: 0...max(1, duration), onEditingChanged: { editing in
+                scrubbing.wrappedValue = editing
+                editingChanged(editing)
+                if !editing { seek(seekValue.wrappedValue) }
+            }).tint(accent).controlSize(.mini)
+                .environment(\.appearsActive, true)
+                .animation(.easeInOut(duration: 0.35), value: accent)
+                .disabled(!available || duration <= 0).accessibilityLabel("播放进度")
+                .accessibilityValue("\(MediaService.time(position))，剩余 \(MediaService.time(max(0, duration-position)))")
+                .onAppear { seekValue.wrappedValue = progress.position }
+                .onChange(of: progress.position) { _, value in
+                    if !scrubbing.wrappedValue { seekValue.wrappedValue = value }
+                }
+            if showsTimes {
+                timeLabel("−" + MediaService.time(max(0, duration - position)),
+                          template: "−" + MediaService.time(duration), alignment: .trailing)
             }
-            .font(.system(size: 9, design: .monospaced)).foregroundStyle(.secondary)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("播放时间")
-            .accessibilityValue("\(MediaService.time(progress.position))，剩余 \(MediaService.time(max(0, duration-progress.position)))")
-        }
         }
     }
-}
 
-struct VolumeControl: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @ObservedObject var volume: OutputVolume
-    var editingChanged: (Bool) -> Void
-    var body: some View {
-        HStack(spacing: 5) {
-            Image(systemName: volume.value == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                .font(.system(size: 10)).foregroundStyle(.secondary)
-                .frame(width: 14).accessibilityHidden(true)
-            Slider(value: Binding(get: { volume.value }, set: { volume.set($0) }), in: 0...1,
-                   onEditingChanged: editingChanged)
-                .tint(Color(white: colorScheme == .dark ? 0.60 : 0.35))
-                .controlSize(.mini)
-                .disabled(!volume.available)
-                .accessibilityLabel("系统输出音量")
-                .accessibilityValue("\(Int((volume.value * 100).rounded()))%")
-        }
-        .help(volume.available ? "系统输出音量" : "当前输出设备不支持系统音量调整")
+    private func timeLabel(_ text: String, template: String, alignment: Alignment) -> some View {
+        Text(template).hidden()
+            .overlay(alignment: alignment) { Text(text).fixedSize() }
+            .font(.system(size: 9, design: .monospaced))
+            .foregroundStyle(.secondary)
+            .fixedSize()
+            .accessibilityHidden(true)
     }
 }
 
@@ -1100,7 +1091,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let point = NSEvent.mouseLocation
         let inside = interactionRect.contains(point)
         // Reassigning this property also commits AppKit window tags even when the value is unchanged.
-        if panel.ignoresMouseEvents != !inside { panel.ignoresMouseEvents = !inside }
+        let ignoresMouse = !inside && !model.scrubbing
+        if panel.ignoresMouseEvents != ignoresMouse { panel.ignoresMouseEvents = ignoresMouse }
+        if model.expandedArtworkReady { model.audioOutputStrip?.updateHover(at: point) }
         // Keep the settled hover width while the lyric wing moves.
         if !model.expanded && model.compactLyricsTransitioning { return }
         if !inside { dismissedUntilExit = false }
