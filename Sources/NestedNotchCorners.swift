@@ -44,20 +44,20 @@ struct DeviceCornerBackground: View {
         let isDark = colorScheme == .dark
         let relief = isPressed ? 0.32 : 1.0
         let rimStrength = isPressed ? 0.5 : 1.0
-        let bottom = isDark ? 0.17 : 0.88
-        let top = bottom + (isDark ? 0.07 : 0.075) * relief
-        let shadow = (isDark ? 0.40 : 0.11) * relief
+        let fill: [Color] = isDark
+            ? [.white.opacity(isPressed ? 0.065 : 0.09), .white.opacity(isPressed ? 0.045 : 0.065)]
+            : [Color(white: 0.88 + 0.075 * relief), Color(white: 0.88)]
+        let shadow = isDark ? 0 : 0.11 * relief
 
-        outline.fill(LinearGradient(colors: [Color(white: top), Color(white: bottom)],
-                                    startPoint: .top, endPoint: .bottom))
+        outline.fill(LinearGradient(colors: fill, startPoint: .top, endPoint: .bottom))
             .shadow(color: .black.opacity(shadow), radius: isPressed ? 0.6 : 1.45,
-                    y: isPressed ? 0.35 : (isDark ? 1.65 : 1))
+                    y: isPressed ? 0.35 : 1)
             .overlay {
                 outline.stroke(LinearGradient(colors: [
-                    .white.opacity((isDark ? 0.29 : 0.78) * rimStrength),
-                    .clear,
-                    .black.opacity((isDark ? 0.46 : 0.12) * rimStrength)
-                ], startPoint: .top, endPoint: .bottom), lineWidth: 1.25)
+                    .white.opacity((isDark ? 0.18 : 0.78) * rimStrength),
+                    isDark ? .white.opacity(0.035) : .clear,
+                    isDark ? .white.opacity(0.035 * rimStrength) : .black.opacity(0.12 * rimStrength)
+                ], startPoint: .top, endPoint: .bottom), lineWidth: isDark ? 0.75 : 1.25)
                 .clipShape(outline)
             }
             .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isPressed)

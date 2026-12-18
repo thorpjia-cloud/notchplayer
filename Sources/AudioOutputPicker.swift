@@ -123,6 +123,7 @@ private final class CenteredOutputButton: NSButton {
 }
 
 struct AudioOutputPicker: NSViewRepresentable {
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var volume: OutputVolume
     var presentationChanged: (Bool) -> Void
     var buttonReady: (NSButton) -> Void
@@ -152,7 +153,7 @@ struct AudioOutputPicker: NSViewRepresentable {
         context.coordinator.presentationChanged = presentationChanged
         button.title = showsName ? volume.outputName : ""
         button.imagePosition = showsName ? .imageLeading : .imageOnly
-        button.font = .systemFont(ofSize: 10, weight: .medium)
+        button.font = .systemFont(ofSize: 10, weight: showsName && colorScheme == .dark ? .regular : .medium)
         button.lineBreakMode = .byTruncatingTail
         button.toolTip = "播放设备：\(volume.outputName)"
         button.setAccessibilityLabel("播放设备：\(volume.outputName)")

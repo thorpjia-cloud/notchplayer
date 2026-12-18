@@ -7,7 +7,7 @@ final class PlaybackProgress: ObservableObject {
     private var elapsed: Double = 0
     private var timestamp = Date()
     private var rate: Double = 1
-    private var duration: Double = 0
+    private(set) var duration: Double = 0
     private var playing = false
     private var available = false
     private var visible = false
@@ -33,9 +33,9 @@ final class PlaybackProgress: ObservableObject {
         return available ? max(0, duration > 0 ? min(duration, current) : current) : 0
     }
 
-    func timeUntilPosition(_ target: Double) -> TimeInterval? {
+    func timeUntilPosition(_ target: Double, at now: Date) -> TimeInterval? {
         guard playing, available, rate > 0, duration <= 0 || target <= duration else { return nil }
-        return max(0, target - position(at: Date())) / rate
+        return max(0, target - position(at: now)) / rate
     }
 
     func refresh(now: Date = Date()) {

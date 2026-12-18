@@ -1,0 +1,278 @@
+import Foundation
+
+struct CatalogLyrics: Hashable {
+    let title: String
+    let artist: String
+    let album: String
+    let duration: TimeInterval
+
+    init?(track: ArtworkState.Track, duration: TimeInterval, metadata: [String: Any]) {
+        guard let reportedTitle = metadata["title"] as? String, !reportedTitle.isEmpty,
+              Self.supports(track: track, metadata: metadata) else { return nil }
+        title = track.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        artist = track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        album = track.album.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !Self.normalized(title).isEmpty, !Self.normalized(artist).isEmpty,
+              title.count <= 250, artist.count <= 250, (1...3600).contains(duration) else { return nil }
+        self.duration = (duration * 10).rounded() / 10
+    }
+
+    private static func supports(track: ArtworkState.Track, metadata: [String: Any], continuing: Bool = false) -> Bool {
+        let source = metadata["parentApplicationBundleIdentifier"] as? String ?? metadata["bundleIdentifier"] as? String
+        guard source == track.source else { return false }
+        let mediaType = metadata["mediaType"] as? String
+        let isMusic = mediaType == "MRMediaRemoteMediaTypeMusic"
+        switch source {
+        case "com.apple.Music":
+            guard isMusic || (continuing && mediaType == nil) else { return false }
+        case "com.spotify.client":
+            let identifiers = ["contentItemIdentifier", "uniqueIdentifier"].compactMap { metadata[$0] as? String }
+            let spotifyItems = identifiers.filter { $0.hasPrefix("spotify:") || $0.hasPrefix("https://open.spotify.com/") }
+            if spotifyItems.isEmpty {
+                guard isMusic || (continuing && mediaType == nil) else { return false }
+            } else {
+                guard spotifyItems.allSatisfy({ $0.hasPrefix("spotify:track:") || $0.hasPrefix("https://open.spotify.com/track/") }) else { return false }
+                guard isMusic || mediaType == "kMRMediaRemoteNowPlayingInfoTypeAudio" || mediaType == nil else { return false }
+            }
+        default:
+            return false
+        }
+        return true
+    }
+
+    static func canContinue(track: ArtworkState.Track, metadata: [String: Any]) -> Bool {
+        if (metadata["title"] as? String)?.isEmpty != false {
+            let reportedID = metadata["contentItemIdentifier"] as? String ?? metadata["uniqueIdentifier"] as? String
+            guard let reportedID, reportedID == track.id else { return false }
+        }
+        return supports(track: track, metadata: metadata, continuing: true)
+    }
+
+    var searchURL: URL? {
+        var url = URLComponents(string: "https://lrclib.net/api/search")
+        url?.queryItems = [
+            URLQueryItem(name: "track_name", value: Self.credits(in: Self.remasterLabel(in: title)?.name ?? title).name),
+            URLQueryItem(name: "artist_name", value: Self.credits(in: artist).name)
+        ]
+        return url?.url
+    }
+
+    var wordSearchURL: URL? {
+        guard !album.isEmpty, let searchURL,
+              var url = URLComponents(url: searchURL, resolvingAgainstBaseURL: false) else { return nil }
+        url.path = "/api/v2/search"
+        url.queryItems?.append(URLQueryItem(name: "album_name", value: album))
+        return url.url
+    }
+
+    var netEaseSearchURL: URL? {
+        var url = URLComponents(string: "https://music.163.com/api/search/get/web")
+        let query = [Self.credits(in: Self.remasterLabel(in: title)?.name ?? title).name, Self.credits(in: artist).name].joined(separator: " ")
+        url?.queryItems = [URLQueryItem(name: "s", value: query),
+                          URLQueryItem(name: "type", value: "1"),
+                          URLQueryItem(name: "limit", value: "15")]
+        return url?.url
+    }
+
+    struct NetEaseSearch: Decodable {
+        struct Results: Decodable {
+            struct Song: Decodable {
+                struct Name: Decodable { let name: String }
+                let id: Int
+                let name: String
+                let artists: [Name]
+                let album: Name
+                let duration: Int
+            }
+            let songs: [Song]?
+        }
+        let code: Int
+        let result: Results?
+    }
+
+    func bestNetEaseIDs(in songs: [NetEaseSearch.Results.Song]) -> [Int] {
+        var bestRank = -1
+        var ids: [Int] = []
+        for song in songs {
+            guard song.id > 0, let rank = matchRank(title: song.name, artist: song.artists.map(\.name).joined(separator: ", "),
+                                                    album: song.album.name, duration: Double(song.duration) / 1000) else { continue }
+            if rank > bestRank {
+                ids = [song.id]
+                bestRank = rank
+            } else if rank == bestRank && !ids.contains(song.id) {
+                ids.append(song.id)
+            }
+        }
+        // More than two equally plausible IDs cannot be checked within the request budget.
+        return ids.count <= 2 ? ids : []
+    }
+
+    struct Record: Decodable {
+        let id: Int?
+        let trackName: String?
+        let artistName: String?
+        let albumName: String?
+        let duration: Double?
+        let instrumental: Bool?
+        let syncedLyrics: String?
+        let hasWordSync: Bool?
+        let lyricsfile: String?
+    }
+
+    private func rank(for record: Record) -> Int? {
+        guard record.instrumental != true, let title = record.trackName, let artist = record.artistName,
+              let duration = record.duration else { return nil }
+        return matchRank(title: title, artist: artist, album: record.albumName ?? "", duration: duration)
+    }
+
+    func bestWordID(in records: [Record]) -> Int? {
+        let candidates = records.compactMap { record -> (id: Int, albumMatches: Bool, delta: Double, rank: Int)? in
+            guard record.hasWordSync == true, let id = record.id, id > 0,
+                  let rank = rank(for: record), let seconds = record.duration else { return nil }
+            let sameAlbum = Self.normalized(record.albumName ?? "") == Self.normalized(album)
+            return (id, sameAlbum, abs(seconds - duration), rank)
+        }.sorted { lhs, rhs in
+            if lhs.albumMatches != rhs.albumMatches { return lhs.albumMatches }
+            if lhs.delta != rhs.delta { return lhs.delta < rhs.delta }
+            return lhs.rank > rhs.rank
+        }
+        guard let best = candidates.first else { return nil }
+        // Do not pick between tracks that convey the same edition and duration evidence.
+        if candidates.dropFirst().contains(where: {
+            $0.id != best.id && $0.albumMatches == best.albumMatches && abs($0.delta - best.delta) < 0.005 && $0.rank == best.rank
+        }) { return nil }
+        return best.id
+    }
+
+    func verifiedCues(in record: Record) -> [LyricCue] {
+        guard rank(for: record) != nil else { return [] }
+        let lineCues = record.syncedLyrics.map(LyricCue.parse) ?? []
+        let timed = record.lyricsfile.map { LyricWordTiming.lyricsfile($0, duration: duration) } ?? []
+        let cues = LyricWordTiming.overlay(timed, on: lineCues)
+        guard cues.last.map({ $0.time <= duration + 2 }) == true else { return [] }
+        return cues
+    }
+
+    func syncedCues(in records: [Record]) -> [LyricCue] {
+        var bestRank = -1
+        var bestCues: [LyricCue]?
+        for record in records {
+            guard let rank = rank(for: record), rank >= bestRank else { continue }
+            let cues = verifiedCues(in: record)
+            guard !cues.isEmpty else { continue }
+            if rank > bestRank {
+                bestRank = rank
+                bestCues = cues
+            } else if bestCues != cues {
+                // Equally plausible recordings with different timed lyrics are ambiguous.
+                bestCues = nil
+            }
+        }
+        return bestCues ?? []
+    }
+
+    func netEaseCues(_ cues: [LyricCue]) -> [LyricCue] {
+        let filtered = cues.filter { cue in
+            cue.text.range(of: #"(?i)^(作词|作曲|编曲|混音|录音|母带|制作(?:人)?|词|曲|演唱|歌手|翻译|译者|字幕|歌词制作|produced by|written by|lyrics by|composer|songwriter|producer|arranger|lyricist|mixed by|engineered by|translation|transcribed by|synced by|artist|title)\s*[:：]"#,
+                           options: .regularExpression) == nil
+        }
+        guard let last = filtered.last, last.time <= duration + 2,
+              filtered.lazy.filter({ !$0.text.isEmpty }).prefix(2).count == 2 else { return [] }
+        return filtered
+    }
+
+    private func matchRank(title: String, artist: String, album: String, duration: TimeInterval) -> Int? {
+        let expectedTitleLabel = Self.remasterLabel(in: self.title)
+        let expectedAlbumLabel = Self.remasterLabel(in: self.album)
+        let foundTitleLabel = Self.remasterLabel(in: title)
+        let foundAlbumLabel = Self.remasterLabel(in: album)
+        let expectedLabels = [expectedTitleLabel, expectedAlbumLabel].compactMap { $0 }
+        let foundLabels = [foundTitleLabel, foundAlbumLabel].compactMap { $0 }
+        let expectedYears = Set(expectedLabels.flatMap(\.years))
+        let foundYears = Set(foundLabels.flatMap(\.years))
+        // A release may put the remaster label on the album or song. Preserve the
+        // anniversary text and reject conflicting years across either field.
+        guard expectedLabels.isEmpty == foundLabels.isEmpty,
+              expectedYears.count <= 1, foundYears.count <= 1,
+              expectedYears.isEmpty || foundYears.isEmpty || expectedYears == foundYears else { return nil }
+
+        let expectedTitle = Self.credits(in: Self.withoutReleaseLabel(expectedTitleLabel?.name ?? self.title))
+        let expectedArtist = Self.credits(in: self.artist)
+        let foundTitle = Self.credits(in: Self.withoutReleaseLabel(foundTitleLabel?.name ?? title))
+        let foundArtist = Self.credits(in: artist)
+        guard abs(duration - self.duration) <= 2,
+              Self.normalized(foundTitle.name) == Self.normalized(expectedTitle.name),
+              Self.normalized(foundArtist.name) == Self.normalized(expectedArtist.name) else { return nil }
+
+        let expectedGuests = expectedTitle.guests.union(expectedArtist.guests)
+        let foundGuests = foundTitle.guests.union(foundArtist.guests)
+        guard expectedGuests.isEmpty || foundGuests.isEmpty || expectedGuests == foundGuests else { return nil }
+        let expectedAlbum = Self.normalized(self.album)
+        var albumRank = 0
+        if !expectedAlbum.isEmpty {
+            if Self.normalized(album) == expectedAlbum {
+                albumRank = 2
+            } else {
+                let base = Self.albumNameWithoutEdition(expectedAlbumLabel?.name ?? self.album)
+                let candidate = Self.albumNameWithoutEdition(foundAlbumLabel?.name ?? album)
+                guard !base.isEmpty, candidate == base else { return nil }
+                albumRank = 1
+            }
+        }
+        return 3 * albumRank
+            + (foundGuests == expectedGuests ? 1 : 0)
+            + (Self.normalized(title) == Self.normalized(self.title) ? 1 : 0)
+    }
+
+    private struct RemasterLabel {
+        let name: String
+        let years: [String]
+    }
+
+    private static let remasterSuffix = try! NSRegularExpression(
+        pattern: #"(?i)\s*[\(\[](?:(\d{4})\s*(?:[-–—]\s*)?)?remaster(?:ed)?(?:\s+(\d{4}))?[\)\]]\s*$"#
+    )
+
+    private static func remasterLabel(in text: String) -> RemasterLabel? {
+        let source = text as NSString
+        guard let match = remasterSuffix.firstMatch(in: text, range: NSRange(location: 0, length: source.length)) else {
+            return nil
+        }
+        let years = (1...2).compactMap { index -> String? in
+            let range = match.range(at: index)
+            return range.location == NSNotFound ? nil : source.substring(with: range)
+        }
+        return RemasterLabel(name: source.substring(to: match.range.location), years: years)
+    }
+
+    private static func withoutReleaseLabel(_ text: String) -> String {
+        text.replacingOccurrences(of: #"(?i)\s*[\(\[]explicit[\)\]]\s*$"#,
+                                  with: "", options: .regularExpression)
+    }
+
+    private static func credits(in text: String) -> (name: String, guests: Set<String>) {
+        let range = text.range(of: #"(?i)(?:\s*[\(\[]|\s+(?:[-–—]\s+)?)(?:feat(?:uring)?|ft)\.?\s+([^\[\]\(\)]+)(?:[\)\]]|$)"#,
+                               options: .regularExpression)
+        guard let range else { return (text, []) }
+        let credit = text[range].replacingOccurrences(of: #"(?i)^\s*[\(\[\-–—]?\s*(?:feat(?:uring)?|ft)\.?\s+"#,
+                                                       with: "", options: .regularExpression)
+        let guests = credit.components(separatedBy: CharacterSet(charactersIn: ",;"))
+            .map(normalized).filter { !$0.isEmpty }
+        return (text.replacingCharacters(in: range, with: "").trimmingCharacters(in: .whitespaces), Set(guests))
+    }
+
+    private static func albumNameWithoutEdition(_ album: String) -> String {
+        normalized(withoutReleaseLabel(album).replacingOccurrences(of: #"(?i)\s*(?:[\(\[](?:exclusive edition|deluxe(?: edition)?|expanded edition|bonus tracks?|single|ep)[\)\]]|\s[-–—]\s*(?:single|ep))\s*$"#,
+                                              with: "", options: .regularExpression))
+    }
+
+    private static func normalized(_ text: String) -> String {
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive],
+                     locale: Locale(identifier: "en_US_POSIX"))
+            .replacingOccurrences(of: "&", with: " and ")
+            .replacingOccurrences(of: #"['’‘ʼ]"#, with: "", options: .regularExpression)
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+}

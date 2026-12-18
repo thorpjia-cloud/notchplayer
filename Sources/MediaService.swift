@@ -159,10 +159,11 @@ final class MediaService: ObservableObject {
         }
         guard let title = value["title"] as? String, !title.isEmpty else {
             // A metadata gap is not a stopped player; keep its controls and timeline usable.
-            lyrics.update(track: nil)
             if !session.isActive { clearPlayback() }
             else {
                 artworkState.receive(value, now: ProcessInfo.processInfo.systemUptime)
+                let track = artworkState.track
+                lyrics.update(track: track?.source == ArtworkState.Track.netEaseSource ? nil : track, metadata: value)
                 refreshArtwork()
             }
             return
@@ -191,7 +192,7 @@ final class MediaService: ObservableObject {
         artworkState.receive(value, now: ProcessInfo.processInfo.systemUptime)
         refreshArtwork()
         progress.update(elapsed: elapsed, timestamp: timestamp, rate: rate, duration: duration, playing: playing, available: available)
-        lyrics.update(track: artworkState.track, duration: duration)
+        lyrics.update(track: artworkState.track, duration: duration, metadata: value)
         let application = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
             ?? (value["processIdentifier"] as? NSNumber).flatMap { NSRunningApplication(processIdentifier: $0.int32Value) }
         session.observe(processID: application?.processIdentifier, hasTrack: true, playing: playing)
