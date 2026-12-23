@@ -6,6 +6,58 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>notchplayer</title>
         <item>
+            <title>0.2.106</title>
+            <pubDate>Wed, 23 Dec 2026 15:22:19 +0800</pubDate>
+            <sparkle:version>106</sparkle:version>
+            <sparkle:shortVersionString>0.2.106</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[把音乐放在 Mac 顶部：专辑封面、播放控制、实时波形与原生液态玻璃。
+
+## 下载
+
+**[下载 macOS 安装包（DMG）](https://github.com/thorpjia-cloud/notchplayer/releases/download/v0.2.106/notchplayer-0.2.106-macOS-arm64.dmg)** · [ZIP 备用下载](https://github.com/thorpjia-cloud/notchplayer/releases/download/v0.2.106/notchplayer-0.2.106-macOS-arm64.zip)
+
+Apple Silicon（arm64），macOS 14+。Intel Mac 可继续使用 [0.2.102](https://github.com/thorpjia-cloud/notchplayer/releases/tag/v0.2.102)。实时波形需要 macOS 14.2+，原生 Liquid Glass 需要 macOS 26+。
+
+## 安装
+
+1. 打开 DMG，将 **notchplayer.app** 拖入 **Applications（应用程序）**。
+2. 从“应用程序”启动 notchplayer，然后在常用播放器中播放音乐。
+
+> **首次使用注意：** 免费包未经过苹果公证，首次可能需要按 [Apple 官方步骤](https://support.apple.com/102445) 点击“仍要打开”，并允许系统音频录制，以显示实时波形。
+
+## 使用
+
+- **自动出现：** 播放歌曲后，封面和波形从刘海两侧浮现；暂停、切歌和后台播放时保留，退出当前播放器后隐藏。
+- **展开面板：** 鼠标移入顶部刘海区域后点击；移开鼠标后自动收起。
+- **控制音乐：** 播放或暂停、拖动进度、调节音量。展开面板后，在专辑封面上横滑也可切歌。
+- **同步歌词：** 网易云、Apple Music 和 Spotify 桌面端匹配到同步歌词时自动显示。启用歌词总开关后，向左横滑暂时隐藏当前歌曲歌词，向右横滑恢复，切歌自动恢复。
+- **选择设备：** 展开后点击右侧底部的设备图标或名称，可打开系统蓝牙设置或切换输出设备。移入同一栏的音量区域时滑轨延长，拖动时保持宽度。
+- **右键菜单：** 设置、检查更新、使用说明、重新连接播放器、退出 notchplayer。
+
+**网易云音乐用户：** 请在“设置 → 常规 → 播放歌曲时”勾选 **“启用系统歌曲播放通知栏”**，即可显示歌曲信息。
+
+## 本次更新
+
+- 歌词总开关与单曲横滑隐藏独立，切歌自动恢复可用歌词。
+- 浅色玻璃背景更柔和，进度条配色匹配实际透明度。
+- 调整歌手、专辑和进度时间字号，保留歌名滚动；其他信息截断后可悬停查看。
+- 无歧义的 AirPods 设备名称简化显示。
+
+启用歌词时，网易云原生播放器按曲目 ID 获取歌词。Apple Music 和 Spotify 会向 LRCLIB 查询歌名、艺人和专辑，必要时向网易云搜索歌名和艺人，再按曲目 ID 获取歌词。时长在本机筛选。
+
+0.2.67 及更新版本可在应用内点击“检查更新”，下载完成后选择“重启并更新”。0.2.66 及更早版本需要手动安装一次新版。
+
+## 灵感与致谢
+
+交互灵感来自 [NotchNook](https://lo.cafe/notchnook) 与 Apple 灵动岛（Dynamic Island）；通过 [REA](https://github.com/morluto/rea) 辅助研究与实现，界面使用 Apple 原生 Liquid Glass。
+
+感谢 [mediaremote-adapter](https://github.com/ungive/mediaremote-adapter) 作者 Jonas van den Berg。更多说明见 [致谢与许可证](https://github.com/thorpjia-cloud/notchplayer/blob/main/NOTICE.md)。
+]]></description>
+            <enclosure url="https://github.com/thorpjia-cloud/notchplayer/releases/download/v0.2.106/notchplayer-0.2.106-macOS-arm64.zip" length="2034315" type="application/octet-stream" sparkle:edSignature="89ybaLFiSD/thqfi+kQI4bYvgk1fsxVCJ/b2WCUa/V5ftoA/aDeIy3OjUqlSdGOaS/SgtIhiN8TRd34Ct1keDA=="/>
+        </item>
+        <item>
             <title>0.2.105</title>
             <pubDate>Fri, 18 Dec 2026 12:39:37 +0800</pubDate>
             <sparkle:version>105</sparkle:version>
@@ -1752,6 +1804,6 @@ Apple Silicon / Intel 通用包，macOS 14+。实时波形需要 macOS 14.2+，�
     </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: Iccql+tt1gPGy84grjkopC4D4BIvRszCxlfh5tCyDSkxB5uKZJ9FrtSQGLfXAAAKrVVt+8raCXmLuIMEgZDcAQ==
-length: 128911
+edSignature: jD7wqdsF21dXe04o6Gu5iforNpUS07AmiSR5pO0vC30FUxEAOfZQEBhmZ3oKIu8hB7zxSWM4lWTgndT4FMHdCQ==
+length: 132978
 -->
