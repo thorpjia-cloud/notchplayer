@@ -14,21 +14,19 @@ final class NookModel: ObservableObject {
     @Published var usesBlackHeader = false
     @Published var pinned = false
     @Published var hovering = false
+    @Published var lyricsEnabled = true
     @Published private(set) var wantsLyrics = true
     @Published private(set) var lyricsReady = false
     @Published private(set) var compactLyricsTransitioning = false
     private var lyricTransitionGeneration = 0
-    @Published var lyricHintAvailable = false {
-        didSet { if !lyricHintAvailable { holdsLyricHintWhileLoading = false } }
-    }
-    private var holdsLyricHintWhileLoading = false
+    @Published var lyricHintAvailable = false
     @Published var menuBarUsesLightText = true
     var showsLyrics: Bool { wantsLyrics && lyricsReady && layout.lyricWidth > 0 }
     private enum LyricHintHover { case outside, regularWidth, hoverWidth }
     @Published private var lyricHintHover: LyricHintHover = .outside
     var compactHovering: Bool { hovering || lyricHintHover == .hoverWidth }
     var lyricHintEligible: Bool {
-        (!wantsLyrics || holdsLyricHintWhileLoading) && lyricHintAvailable && layout.lyricWidth > 0
+        lyricsEnabled && !showsLyrics && lyricHintAvailable && layout.lyricWidth > 0
     }
     var showsLyricHint: Bool { !expanded && !compactLyricsTransitioning && lyricHintHover != .outside && lyricHintEligible }
     var compactSize: CGSize { layout.compactSize(hovering: compactHovering, lyrics: showsLyrics) }
@@ -106,10 +104,6 @@ final class NookModel: ObservableObject {
         guard wanted != wantsLyrics || ready != lyricsReady else { return }
         let newVisibility = wanted && ready && layout.lyricWidth > 0
         let movesCompactWing = musicVisible && !expanded && showsLyrics != newVisibility
-        if wanted != wantsLyrics {
-            // A confirmed swipe keeps its existing hint until the lyric wing has a line to show.
-            holdsLyricHintWhileLoading = wanted && !ready && showsLyricHint
-        }
         guard movesCompactWing else {
             wantsLyrics = wanted
             lyricsReady = ready
@@ -121,7 +115,6 @@ final class NookModel: ObservableObject {
             ? .easeInOut(duration: 0.15) : resetSpring
         withAnimation(animation, completionCriteria: .removed) {
             compactLyricsTransitioning = true
-            holdsLyricHintWhileLoading = false
             lyricHintHover = .outside
             wantsLyrics = wanted
             lyricsReady = ready
@@ -136,7 +129,6 @@ final class NookModel: ObservableObject {
         guard next != lyricHintHover else { return }
         let animation: Animation? = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? nil : .easeInOut(duration: 0.15)
         withAnimation(animation) {
-            if !inside { holdsLyricHintWhileLoading = false }
             lyricHintHover = next
         }
     }
@@ -158,9 +150,11 @@ final class NookModel: ObservableObject {
 }
 struct StableBackdrop: NSViewRepresentable {
     var expanded: Bool
+    var material: NSVisualEffectView.Material = .hudWindow
+    var opacity: CGFloat = 0.38
     func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()
-        view.material = .hudWindow
+        view.material = material
         view.blendingMode = .behindWindow
         // Keep the blur independent of which app owns keyboard focus.
         view.state = .active
@@ -170,7 +164,8 @@ struct StableBackdrop: NSViewRepresentable {
     func updateNSView(_ view: NSVisualEffectView, context: Context) {
         view.state = .active
         view.appearance = nil
-        view.alphaValue = expanded ? 0.38 : 0
+        view.material = material
+        view.alphaValue = expanded ? opacity : 0
     }
 }
 
@@ -195,6 +190,12 @@ struct SiriGlassSurface: View {
     var body: some View {
         ZStack {
             if #available(macOS 26.0, *) {
+                if panelAppearance.usesLightBackdrop {
+                    // A restrained native blur softens high-frequency details underneath
+                    // the existing clear lens without changing the 50% neutral surface.
+                    StableBackdrop(expanded: true, material: .popover, opacity: 0.14)
+                        .clipShape(outline).opacity(reveal)
+                }
                 // Full native optics need the active window path; masking them suppresses the actual lensing.
                 Color.clear
                     .glassEffect(.clear.interactive(false), in: nativeLensOutline)
@@ -546,20 +547,24 @@ struct MusicView: View {
             VStack(spacing: 0) {
                 VStack(alignment: .leading, spacing: 0) {
                     MarqueeTitle(text: media.title, fontSize: 15, lineHeight: 18, active: model.expanded)
-                    MarqueeTitle(text: media.artist, fontSize: 11, weight: .regular, lineHeight: 14, active: model.expanded)
-                        .foregroundStyle(.secondary)
+                    Text(media.artist).font(.system(size: 12))
+                        .lineLimit(1).truncationMode(.tail).help(media.artist)
+                        .foregroundStyle(.primary.opacity(0.85))
+                        .frame(height: 15, alignment: .leading)
                     if !media.album.isEmpty {
-                        MarqueeTitle(text: media.album, fontSize: 10, weight: .regular, lineHeight: 12, active: model.expanded)
+                        Text(media.album).font(.system(size: 11))
+                            .lineLimit(1).truncationMode(.tail).help(media.album)
                             .foregroundStyle(.secondary)
+                            .frame(height: 14, alignment: .leading)
                     }
-                }.frame(height: 44, alignment: .top)
+                }.frame(maxWidth: .infinity, alignment: .leading).frame(height: 47, alignment: .top)
                 Spacer(minLength: 0)
                 PlaybackProgressControl(progress: media.progress, duration: media.duration,
                                         available: media.available, accent: panelAppearance.progressTint, seek: media.seek,
                                         showsTimes: true) { editing in
                     model.scrubbing = editing
                     if !editing { model.scheduleClose() }
-                }.frame(height: 18)
+                }.frame(height: 22)
                 Spacer(minLength: 0)
                 HStack(spacing: 14) {
                     Button(action: media.previous) {
@@ -695,6 +700,8 @@ struct PlaybackProgressControl: View {
                 editingChanged(editing)
                 if !editing { seek(seekValue.wrappedValue) }
             }).tint(accent).controlSize(.mini)
+                .frame(height: 22)
+                .contentShape(Rectangle())
                 .environment(\.appearsActive, true)
                 .animation(.easeInOut(duration: 0.35), value: accent)
                 .disabled(!available || duration <= 0).accessibilityLabel("播放进度")
@@ -713,7 +720,7 @@ struct PlaybackProgressControl: View {
     private func timeLabel(_ text: String, template: String, alignment: Alignment) -> some View {
         Text(template).hidden()
             .overlay(alignment: alignment) { Text(text).fixedSize() }
-            .font(.system(size: 9, design: .monospaced))
+            .font(.system(size: 11, design: .monospaced))
             .foregroundStyle(.secondary)
             .fixedSize()
             .accessibilityHidden(true)
@@ -797,6 +804,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var lyricsSubscription: AnyCancellable?
     var lyricsSettingsSubscription: AnyCancellable?
     private var lyricHintSubscription: AnyCancellable?
+    private var lyricHiddenSubscription: AnyCancellable?
     var presenceGeneration = 0
     private var compactSwipe = PanelSwipe(threshold: 36, horizontalRatio: 1.3, allowsCollapse: false)
     private var compactSwipeEnd: DispatchWorkItem?
@@ -889,8 +897,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         lyricsSettingsSubscription = lyricsSettings.$isEnabled.removeDuplicates().sink { [weak self] enabled in
             guard let self else { return }
-            self.prepareForCompactLyrics(wanted: enabled, ready: self.model.lyricsReady)
-            self.model.setLyrics(wanted: enabled, ready: self.model.lyricsReady)
+            self.model.lyricsEnabled = enabled
+            let wanted = enabled && !self.media.lyrics.hiddenForTrack
+            self.prepareForCompactLyrics(wanted: wanted, ready: self.model.lyricsReady)
+            self.model.setLyrics(wanted: wanted, ready: self.model.lyricsReady)
+            if !enabled { self.media.lyrics.setTrackHidden(false) }
+            self.updateLyricPresentation()
+        }
+        lyricHiddenSubscription = media.lyrics.$hiddenForTrack.removeDuplicates().sink { [weak self] hidden in
+            guard let self else { return }
+            let wanted = self.model.lyricsEnabled && !hidden
+            self.prepareForCompactLyrics(wanted: wanted, ready: self.model.lyricsReady)
+            self.model.setLyrics(wanted: wanted, ready: self.model.lyricsReady)
             self.updateLyricPresentation()
         }
         lyricHintSubscription = media.lyrics.$canHint.removeDuplicates().sink { [weak self] canHint in
@@ -1261,11 +1279,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func updateLyricPresentation() {
-        media.lyrics.setPresentation(width: model.wantsLyrics ? model.layout.lyricWidth : 0,
-                                     visible: model.musicVisible && !model.expanded)
+        let compact = model.musicVisible && !model.expanded
+        media.lyrics.setPresentation(width: model.lyricsEnabled ? model.layout.lyricWidth : 0,
+                                     visible: compact && model.wantsLyrics, lookupVisible: compact)
     }
     private func handleCompactSwipe(_ event: NSEvent, startsInside: Bool) {
-        guard event.momentumPhase.isEmpty, model.layout.lyricWidth > 0,
+        guard model.lyricsEnabled, event.momentumPhase.isEmpty, model.layout.lyricWidth > 0,
               !event.phase.contains(.mayBegin) else { return }
         compactSwipeEnd?.cancel()
         let x = PanelSwipe.lyricDeltaX(event.scrollingDeltaX, invertedFromDevice: event.isDirectionInvertedFromDevice)
@@ -1284,10 +1303,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func finishCompactSwipe(_ action: PanelSwipe.Action) {
-        guard !model.expanded else { return }
+        guard !model.expanded, model.lyricsEnabled else { return }
         switch action {
-        case .positive: lyricsSettings.isEnabled = true
-        case .negative: lyricsSettings.isEnabled = false
+        case .positive: media.lyrics.setTrackHidden(false)
+        case .negative: media.lyrics.setTrackHidden(true)
         case .collapse, .settle: break
         }
     }

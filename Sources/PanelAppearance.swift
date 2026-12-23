@@ -43,27 +43,30 @@ struct PanelAppearance {
 
     private var isDark: Bool { colorScheme == .dark }
     private var backgroundWhite: CGFloat { isDark ? 0.09 : 0.97 }
-    private var progressReferenceOpacity: CGFloat { isDark ? 0.90 : 0.88 }
+    private var surfaceOpacity: CGFloat { isDark ? 0.90 : 0.50 }
+    var usesLightBackdrop: Bool { !isDark }
 
     var surface: Color {
-        let opacity: CGFloat = isDark ? progressReferenceOpacity : 0.50
-        return Color(nsColor: NSColor(srgbRed: backgroundWhite, green: backgroundWhite, blue: backgroundWhite, alpha: opacity))
+        Color(nsColor: NSColor(srgbRed: backgroundWhite, green: backgroundWhite, blue: backgroundWhite, alpha: surfaceOpacity))
     }
 
     var progressTint: Color {
         let ink = NSColor(srgbRed: isDark ? 1 : 0, green: isDark ? 1 : 0, blue: isDark ? 1 : 0, alpha: 1)
         guard let artwork = artworkColor.usingColorSpace(.sRGB) else { return Color(nsColor: ink) }
-        // Keep the progress tint on its existing contrast reference while testing the lighter surface.
+        // The neutral surface may sit over any desktop color. Compare against the
+        // least favorable luminance on the actual surface, including its transparency.
         let desktop: CGFloat = isDark ? 1 : 0
-        let base = backgroundWhite * progressReferenceOpacity + desktop * (1 - progressReferenceOpacity)
-        let reference = Self.linearize(base * 0.90 + desktop * 0.10)
+        let base = backgroundWhite * surfaceOpacity + desktop * (1 - surfaceOpacity)
+        let reference = Self.linearize(base)
         for step in 0...10 {
             let fraction = CGFloat(step) / 10
             guard let candidate = artwork.blended(withFraction: fraction, of: ink)?.usingColorSpace(.sRGB) else { break }
             let luminance = 0.2126 * Self.linearize(candidate.redComponent)
                 + 0.7152 * Self.linearize(candidate.greenComponent)
                 + 0.0722 * Self.linearize(candidate.blueComponent)
-            if (max(luminance, reference) + 0.05) / (min(luminance, reference) + 0.05) >= 3 {
+            let contrast = isDark ? (luminance + 0.05) / (reference + 0.05)
+                                  : (reference + 0.05) / (luminance + 0.05)
+            if contrast >= 3 {
                 return Color(nsColor: candidate)
             }
         }

@@ -149,6 +149,7 @@ final class CompactLyricsSettings: ObservableObject {
 final class CompactLyrics: ObservableObject {
     @Published private(set) var ready = false
     @Published private(set) var canHint = false
+    @Published private(set) var hiddenForTrack = false
     @Published private(set) var line = LyricPhrase.empty
 
     private struct TimedPhrase {
@@ -188,12 +189,14 @@ final class CompactLyrics: ObservableObject {
 
     private let progress: PlaybackProgress
     private var track: Track?
+    private var presentationTrack: ArtworkState.AlbumTrack?
     private var catalogIdentity: ArtworkState.Track?
     private var lastAvailability: (track: Track, hasLyrics: Bool)?
     private var nextLookup = Date.distantPast
     private var catalogPausedUntil: [CatalogProvider: Date] = [:]
     private var width: CGFloat = 0
     private var visible = false
+    private var lookupVisible = false
     private var request: Task<Void, Never>?
     private var timer: Timer?
     private var cache: [CacheKey: [LyricCue]] = [:]
@@ -201,14 +204,33 @@ final class CompactLyrics: ObservableObject {
 
     init(progress: PlaybackProgress) { self.progress = progress }
 
-    func setPresentation(width: CGFloat, visible: Bool) {
+    func setTrackHidden(_ hidden: Bool) {
+        guard hiddenForTrack != hidden else { return }
+        hiddenForTrack = hidden
+    }
+
+    private func samePresentationTrack(_ previous: ArtworkState.AlbumTrack, _ next: ArtworkState.AlbumTrack) -> Bool {
+        let a = previous.track, b = next.track
+        func compatible(_ x: String, _ y: String) -> Bool { x.isEmpty || y.isEmpty || x == y }
+        guard a.source == b.source, a.title == b.title, compatible(a.album, b.album),
+              previous.duration <= 0 || next.duration <= 0 || abs(previous.duration - next.duration) <= 2 else { return false }
+        if let first = a.providerTrackID, let second = b.providerTrackID, first != second { return false }
+        if compatible(a.artist, b.artist) { return true }
+        // NetEase alternates between the lead artist and the complete credit list.
+        return a.source == ArtworkState.Track.netEaseSource &&
+            (a.artist.hasPrefix(b.artist + "/") || b.artist.hasPrefix(a.artist + "/"))
+    }
+
+    func setPresentation(width: CGFloat, visible: Bool, lookupVisible: Bool? = nil) {
+        let lookupVisible = lookupVisible ?? visible
         let resized = self.width != width
-        let revealed = visible && !self.visible
+        let revealed = lookupVisible && !self.lookupVisible
         if revealed, case .catalog = track, let key = track?.cacheKey, cache[key] == nil {
             nextLookup = .distantPast
         }
         self.width = width
         self.visible = visible
+        self.lookupVisible = lookupVisible
         if width == 0 {
             request?.cancel()
             request = nil
@@ -217,11 +239,22 @@ final class CompactLyrics: ObservableObject {
         } else if resized { load() }
         else {
             refresh()
-            if visible && cues.isEmpty { load() }
+            if lookupVisible && cues.isEmpty { load() }
         }
     }
 
     func update(track: ArtworkState.Track?, duration: Double = 0, metadata: [String: Any] = [:]) {
+        var resetHidden = false
+        if let track {
+            let next = ArtworkState.AlbumTrack(track: track, duration: duration)
+            if let previous = presentationTrack {
+                resetHidden = !samePresentationTrack(previous, next)
+            }
+            presentationTrack = next
+        } else if metadata.isEmpty {
+            presentationTrack = nil
+            resetHidden = true
+        }
         let candidate: Track? = track.flatMap {
             if $0.source == ArtworkState.Track.netEaseSource {
                 return .netEase(ArtworkState.AlbumTrack(track: $0, duration: duration))
@@ -250,6 +283,7 @@ final class CompactLyrics: ObservableObject {
         } else {
             refresh()
         }
+        if resetHidden { setTrackHidden(false) }
         if cues.isEmpty { load() }
     }
 
@@ -266,7 +300,7 @@ final class CompactLyrics: ObservableObject {
         guard width > 0, let track else { setCues([]); return }
         guard request == nil, Date() >= nextLookup else { return }
         if case .catalog(let song) = track {
-            guard visible else { return }
+            guard lookupVisible else { return }
             let key = CacheKey.catalog(song)
             if let saved = cache[key] {
                 finishLookup(saved, key: key)
@@ -349,7 +383,7 @@ final class CompactLyrics: ObservableObject {
             var retry: [CatalogProvider] = []
             for provider in providers {
                 guard !Task.isCancelled, self.track == track else { return }
-                guard visible else { request = nil; return }
+                guard lookupVisible else { request = nil; return }
                 guard Date() >= catalogPausedUntil[provider, default: .distantPast] else { continue }
                 let result: CatalogResult<[LyricCue]>
                 switch provider {
@@ -381,7 +415,7 @@ final class CompactLyrics: ObservableObject {
                 case .unavailable: break
                 }
             }
-            guard pass == 0, !retry.isEmpty, visible else { break }
+            guard pass == 0, !retry.isEmpty, lookupVisible else { break }
             do { try await Task.sleep(for: .seconds(2)) }
             catch { return }
             providers = retry
@@ -393,7 +427,7 @@ final class CompactLyrics: ObservableObject {
         } else {
             // Retain no negative cache after failures or backoff. Re-entering the wing can try again.
             request = nil
-            nextLookup = visible ? .distantFuture : .distantPast
+            nextLookup = lookupVisible ? .distantFuture : .distantPast
         }
     }
 

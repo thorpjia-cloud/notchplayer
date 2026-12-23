@@ -163,7 +163,7 @@ final class MediaService: ObservableObject {
             else {
                 artworkState.receive(value, now: ProcessInfo.processInfo.systemUptime)
                 let track = artworkState.track
-                lyrics.update(track: track?.source == ArtworkState.Track.netEaseSource ? nil : track, metadata: value)
+                lyrics.update(track: track, duration: duration, metadata: value)
                 refreshArtwork()
             }
             return

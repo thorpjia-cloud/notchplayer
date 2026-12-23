@@ -61,6 +61,24 @@ enum SystemAudioOutput {
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
+    private static func shortProductName(_ name: String) -> String {
+        // Only strip an explicit possessive prefix from recognizable AirPods model names.
+        let pattern = #"^.+?(?:['’]s\s+|的\s*)(AirPods(?: Pro| Max)?(?: [1-4])?)$"#
+        guard let range = name.range(of: pattern, options: [.regularExpression, .caseInsensitive]),
+              range == name.startIndex..<name.endIndex,
+              let suffix = name.range(of: #"AirPods(?: Pro| Max)?(?: [1-4])?$"#, options: [.regularExpression, .caseInsensitive]) else { return name }
+        return String(name[suffix])
+    }
+
+    static func displayName(for fullName: String, availableDevices: [AudioOutputDevice]) -> String {
+        let short = shortProductName(fullName)
+        guard short != fullName else { return fullName }
+        let matches = availableDevices.filter {
+            shortProductName($0.name).caseInsensitiveCompare(short) == .orderedSame
+        }
+        return matches.count == 1 && matches.first?.name == fullName ? short : fullName
+    }
+
     static func select(_ device: AudioDeviceID) -> OSStatus {
         // Revalidate at selection time because headphones can disconnect while the menu is open.
         guard devices().contains(where: { $0.id == device }) else { return kAudioHardwareBadDeviceError }
@@ -169,6 +187,7 @@ final class AudioOutputStripView: NSView {
     private var dragging = false
     private var active = false
     private var menuPresented = false
+    private var lastOutputName: String?
     var editingChanged: (Bool) -> Void = { _ in }
 
     init(target: AnyObject, deviceAction: Selector, volumeAction: Selector) {
@@ -241,6 +260,8 @@ final class AudioOutputStripView: NSView {
     }
 
     func update(volume: OutputVolume, isDark: Bool, expanded: Bool, menuPresented: Bool) {
+        let entered = expanded && !active
+        let menuChanged = self.menuPresented != menuPresented
         active = expanded
         if !expanded {
             stopAnimation()
@@ -249,7 +270,10 @@ final class AudioOutputStripView: NSView {
         }
         if menuPresented && !self.menuPresented { stopAnimation() }
         self.menuPresented = menuPresented
-        if deviceButton.title != volume.outputName { deviceButton.title = volume.outputName }
+        if entered || menuChanged || lastOutputName != volume.outputName {
+            lastOutputName = volume.outputName
+            deviceButton.title = SystemAudioOutput.displayName(for: volume.outputName, availableDevices: SystemAudioOutput.devices())
+        }
         deviceButton.font = .systemFont(ofSize: 10, weight: isDark ? .regular : .medium)
         deviceButton.toolTip = "播放设备：\(volume.outputName)"
         deviceButton.setAccessibilityLabel("播放设备：\(volume.outputName)")
@@ -272,6 +296,14 @@ final class AudioOutputStripView: NSView {
         let point = convert(window.convertPoint(fromScreen: screenPoint), from: nil)
         // The currently drawn volume region includes the new space as it opens.
         let hovered = slider.isEnabled && geometry.volumeRegion.contains(point)
+        if hovered, progress < 1, let cell = slider.cell as? NSSliderCell {
+            let knob = slider.convert(cell.knobRect(flipped: slider.isFlipped), to: self)
+            // Do not move the thumb away from someone who is about to grab it.
+            if !knob.isEmpty && knob.insetBy(dx: -5, dy: -5).contains(point) {
+                stopAnimation()
+                return
+            }
+        }
         animate(to: hovered ? 1 : 0)
     }
 
