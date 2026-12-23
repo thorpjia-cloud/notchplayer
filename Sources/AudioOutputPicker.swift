@@ -296,14 +296,6 @@ final class AudioOutputStripView: NSView {
         let point = convert(window.convertPoint(fromScreen: screenPoint), from: nil)
         // The currently drawn volume region includes the new space as it opens.
         let hovered = slider.isEnabled && geometry.volumeRegion.contains(point)
-        if hovered, progress < 1, let cell = slider.cell as? NSSliderCell {
-            let knob = slider.convert(cell.knobRect(flipped: slider.isFlipped), to: self)
-            // Do not move the thumb away from someone who is about to grab it.
-            if !knob.isEmpty && knob.insetBy(dx: -5, dy: -5).contains(point) {
-                stopAnimation()
-                return
-            }
-        }
         animate(to: hovered ? 1 : 0)
     }
 
