@@ -219,9 +219,15 @@ struct CatalogLyrics: Hashable {
                 albumRank = 1
             }
         }
-        return 3 * albumRank
+        let metadataRank = 3 * albumRank
             + (foundGuests == expectedGuests ? 1 : 0)
             + (Self.normalized(title) == Self.normalized(self.title) ? 1 : 0)
+        // Normalization admits variants of punctuation for matching. Prefer a literal
+        // title match when the stronger edition and credit evidence is otherwise tied.
+        let literalTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            .precomposedStringWithCanonicalMapping.lowercased()
+        let expectedLiteralTitle = self.title.precomposedStringWithCanonicalMapping.lowercased()
+        return 2 * metadataRank + (literalTitle == expectedLiteralTitle ? 1 : 0)
     }
 
     private struct RemasterLabel {
