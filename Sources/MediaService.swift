@@ -168,13 +168,23 @@ final class MediaService: ObservableObject {
             }
             return
         }
+        let receivedAt = Date()
+        let previousTrack = artworkState.track
+        let generation = artworkState.generation
+        artworkState.receive(value, now: ProcessInfo.processInfo.systemUptime)
+        let durationMicros = (value["durationMicros"] as? NSNumber)?.doubleValue
+        let reportedDuration = durationMicros.flatMap { $0 > 0 && $0.isFinite ? $0 / 1_000_000 : nil }
+        let sameTimeline = previousTrack != nil && artworkState.generation == generation
+            && (reportedDuration.map { duration == 0 || abs($0 - duration) <= 2 } ?? true)
         assign(\.title, title)
         assign(\.artist, value["artist"] as? String ?? "未知歌手")
         assign(\.album, value["album"] as? String ?? "")
-        assign(\.playing, value["playing"] as? Bool ?? false)
+        assign(\.playing, value["playing"] as? Bool ?? (sameTimeline && playing))
         assign(\.available, true); assign(\.error, nil)
         let previousBundleID = bundleID
-        bundleID = value["parentApplicationBundleIdentifier"] as? String ?? value["bundleIdentifier"] as? String ?? "com.apple.Music"
+        bundleID = value["parentApplicationBundleIdentifier"] as? String
+            ?? value["bundleIdentifier"] as? String
+            ?? (sameTimeline ? previousBundleID : "com.apple.Music")
         spectrum.update(bundleID: bundleID, playing: playing)
         if bundleID != previousBundleID || source == "系统正在播放" {
             if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
@@ -182,14 +192,24 @@ final class MediaService: ObservableObject {
             } else { assign(\.source, "正在播放") }
             if bundleID == "com.apple.Music" { assign(\.source, "Apple Music") }
         }
-        assign(\.duration, ((value["durationMicros"] as? NSNumber)?.doubleValue ?? 0) / 1_000_000)
-        elapsed = ((value["elapsedTimeMicros"] as? NSNumber)?.doubleValue ?? 0) / 1_000_000
-        if let micros = (value["timestampEpochMicros"] as? NSNumber)?.doubleValue {
-            timestamp = Date(timeIntervalSince1970: micros / 1_000_000)
-        } else { timestamp = Date() }
-        rate = (value["playbackRate"] as? NSNumber)?.doubleValue ?? (playing ? 1 : 0)
+        assign(\.duration, reportedDuration ?? (sameTimeline ? duration : 0))
+        if let micros = (value["elapsedTimeMicros"] as? NSNumber)?.doubleValue,
+           micros.isFinite, micros >= 0 {
+            elapsed = micros / 1_000_000
+            if let sampleTime = (value["timestampEpochMicros"] as? NSNumber)?.doubleValue, sampleTime.isFinite, sampleTime > 0 {
+                timestamp = Date(timeIntervalSince1970: sampleTime / 1_000_000)
+            } else {
+                timestamp = receivedAt
+            }
+        } else {
+            // Keep a compatible track's clock when a snapshot omits position.
+            // An explicit zero is still a seek and a new track starts at zero.
+            elapsed = sameTimeline ? progress.position(at: receivedAt) : 0
+            timestamp = receivedAt
+        }
+        let defaultRate = sameTimeline && rate > 0 ? rate : 1
+        rate = (value["playbackRate"] as? NSNumber)?.doubleValue ?? (playing ? defaultRate : 0)
         if playing && rate == 0 { rate = 1 }
-        artworkState.receive(value, now: ProcessInfo.processInfo.systemUptime)
         refreshArtwork()
         progress.update(elapsed: elapsed, timestamp: timestamp, rate: rate, duration: duration, playing: playing, available: available)
         lyrics.update(track: artworkState.track, duration: duration, metadata: value)

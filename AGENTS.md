@@ -25,7 +25,7 @@
 - 应用安装路径为 `/Applications/notchplayer.app`，启动入口为 `打开notchplayer.command`，兼容旧的 `~/Applications/notchplayer.app` 安装；构建使用项目相对路径。
 - `local.nooklab.prototype` 是沿用的应用权限身份，不因名称或目录调整而更改。
 - 本地 `Backups/` 和 `dist/` 不纳入 Git；远端恢复材料使用 `Releases/`。
-- 修改歌词匹配、请求或时间轴后，运行 `zsh Tools/check-lyrics.sh`。该检查使用合成响应和时间轴，可离线运行。
+- 修改歌词匹配、请求或时间轴后，运行 `zsh Tools/check-lyrics.sh`。涉及监听、播放时钟、缓存或显示边界时，再运行 `zsh Tools/check-lyrics-diagnosis.sh`。两项检查均可离线运行。
 
 - 0.2.67 起使用 Sparkle 更新。应用版本及 `CFBundleVersion` 均需递增；使用 `Tools/package-release.sh` 生成签名更新列表。Apple Silicon 更新条目必须明确包含 `sparkle:hardwareRequirements=arm64`，保留已发布的兼容版本条目供旧 Intel 用户使用。GitHub Release 必须同时上传 `appcast.xml` 和对应 ZIP，附件就绪后再发布为 Latest；签名私钥留在钥匙串，禁止提交。
 

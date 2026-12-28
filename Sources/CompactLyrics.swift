@@ -201,7 +201,8 @@ final class CompactLyrics: ObservableObject {
     }
 
     private let progress: PlaybackProgress
-    private let network: URLSession
+    private let requestData: (URLRequest) async throws -> (Data, URLResponse)
+    private let now: () -> Date
     private var track: Track?
     private var presentationTrack: ArtworkState.AlbumTrack?
     private var catalogIdentity: ArtworkState.Track?
@@ -222,9 +223,16 @@ final class CompactLyrics: ObservableObject {
     private var cache: [CacheKey: CachedLookup] = [:]
     private var cues: [TimedPhrase] = []
 
-    init(progress: PlaybackProgress, network: URLSession? = nil) {
+    convenience init(progress: PlaybackProgress, network: URLSession? = nil, now: @escaping () -> Date = Date.init) {
+        let session = network ?? Self.defaultNetwork
+        self.init(progress: progress, now: now, requestData: { try await session.data(for: $0) })
+    }
+
+    init(progress: PlaybackProgress, now: @escaping () -> Date = Date.init,
+         requestData: @escaping (URLRequest) async throws -> (Data, URLResponse)) {
         self.progress = progress
-        self.network = network ?? Self.defaultNetwork
+        self.requestData = requestData
+        self.now = now
     }
 
     func setTrackHidden(_ hidden: Bool) {
@@ -323,7 +331,7 @@ final class CompactLyrics: ObservableObject {
 
     private func load() {
         guard width > 0, let track else { setCues([]); return }
-        guard request == nil, Date() >= nextLookup else { return }
+        guard request == nil, now() >= nextLookup else { return }
         if case .catalog(let song) = track {
             guard lookupVisible else { return }
             let key = CacheKey.catalog(song)
@@ -367,21 +375,21 @@ final class CompactLyrics: ObservableObject {
         request = nil
         guard let result, let key else {
             // Retry on a subsequent media update, without running another poller.
-            nextLookup = Date().addingTimeInterval(10)
+            nextLookup = now().addingTimeInterval(10)
             return
         }
         publishLookup(result, key: key)
     }
 
     private func cachedCues(for key: CacheKey) -> [LyricCue]? {
-        guard let entry = cache[key], entry.expires > Date() else { return nil }
+        guard let entry = cache[key], entry.expires > now() else { return nil }
         return entry.cues
     }
 
     private func publishLookup(_ result: [LyricCue], key: CacheKey) {
         if cache[key] == nil && cache.count >= 24 { cache.removeAll(keepingCapacity: true) }
         // A provider can add timed lyrics later. Age misses out on subsequent playback events.
-        let expires = result.isEmpty ? Date().addingTimeInterval(600) : .distantFuture
+        let expires = result.isEmpty ? now().addingTimeInterval(600) : .distantFuture
         cache[key] = CachedLookup(cues: result, expires: expires)
         applyLookup(result, expires: expires)
     }
@@ -399,21 +407,31 @@ final class CompactLyrics: ObservableObject {
         case found(Value)
         case temporaryFailure
         case paused(until: Date)
+        case invalidResponse
         case unavailable
 
-        var recoveryDate: Date? {
+        func recoveryDate(at now: Date) -> Date? {
             switch self {
-            case .temporaryFailure: return Date().addingTimeInterval(2)
-            case .paused(let date): return max(date, Date().addingTimeInterval(1))
+            case .temporaryFailure: return now.addingTimeInterval(2)
+            case .paused(let date): return max(date, now.addingTimeInterval(1))
+            default: return nil
+            }
+        }
+
+        var incompleteSearch: CatalogResult<[LyricCue]>? {
+            switch self {
+            case .temporaryFailure: return .temporaryFailure
+            case .invalidResponse: return .invalidResponse
             default: return nil
             }
         }
 
         func decode<Decoded>(_ transform: (Value) -> Decoded?) -> CatalogResult<Decoded> {
             switch self {
-            case .found(let value): return transform(value).map(CatalogResult<Decoded>.found) ?? .unavailable
+            case .found(let value): return transform(value).map(CatalogResult<Decoded>.found) ?? .invalidResponse
             case .temporaryFailure: return .temporaryFailure
             case .paused(let date): return .paused(until: date)
+            case .invalidResponse: return .invalidResponse
             case .unavailable: return .unavailable
             }
         }
@@ -432,7 +450,7 @@ final class CompactLyrics: ObservableObject {
         for provider in providers {
             guard !Task.isCancelled, self.track == track else { return nil }
             guard lookupVisible else { request = nil; return nil }
-            if let until = catalogPausedUntil[provider], until > Date() {
+            if let until = catalogPausedUntil[provider], until > now() {
                 search.retries[provider] = until
                 continue
             }
@@ -460,10 +478,10 @@ final class CompactLyrics: ObservableObject {
                 }
             case .paused(let until):
                 catalogPausedUntil[provider] = until
-                search.retries[provider] = result.recoveryDate
+                search.retries[provider] = result.recoveryDate(at: now())
             case .temporaryFailure:
-                search.retries[provider] = result.recoveryDate
-            case .unavailable:
+                search.retries[provider] = result.recoveryDate(at: now())
+            case .invalidResponse, .unavailable:
                 break
             }
         }
@@ -490,16 +508,16 @@ final class CompactLyrics: ObservableObject {
             lines = original.lines
 
             if lines == nil, let appleID, !originalMisses.isEmpty,
-               localized == nil || appleRetryAt.map({ $0 <= Date() }) == true {
+               localized == nil || appleRetryAt.map({ $0 <= now() }) == true {
                 guard lookupVisible else { request = nil; return }
-                if appleCatalogPausedUntil > Date() {
+                if appleCatalogPausedUntil > now() {
                     appleRetryAt = appleCatalogPausedUntil
                 } else {
                     let result = await fetchLocalizedAppleSong(song, id: appleID)
                     guard !Task.isCancelled, self.track == track else { return }
                     if case .paused(let until) = result { appleCatalogPausedUntil = until }
                     localized = result
-                    appleRetryAt = result.recoveryDate
+                    appleRetryAt = result.recoveryDate(at: now())
                 }
             }
 
@@ -519,13 +537,13 @@ final class CompactLyrics: ObservableObject {
                 lines = search.lines
             }
 
-            let deadline = Date().addingTimeInterval(60)
+            let deadline = now().addingTimeInterval(60)
             let originalRetries = original.retries.filter { $0.value <= deadline }
             let localizedRetries = alternateRetries.filter { $0.value <= deadline }
             var retryDates = Array(originalRetries.values) + Array(localizedRetries.values)
             if let appleRetryAt, appleRetryAt <= deadline { retryDates.append(appleRetryAt) }
             guard pass == 0, lookupVisible, let retryAt = retryDates.max() else { break }
-            do { try await Task.sleep(for: .seconds(max(0, retryAt.timeIntervalSinceNow))) }
+            do { try await Task.sleep(for: .seconds(max(0, retryAt.timeIntervalSince(now())))) }
             catch { return }
             providers = allProviders.filter { originalRetries[$0] != nil }
             retryAlternate = Set(localizedRetries.keys)
@@ -549,7 +567,7 @@ final class CompactLyrics: ObservableObject {
     private func deferCatalogLookup(until earliest: Date = .distantPast) {
         // After the bounded retry, wait for a playback or presentation event and honor backoff.
         request = nil
-        nextLookup = max(Date().addingTimeInterval(30), earliest)
+        nextLookup = max(now().addingTimeInterval(30), earliest)
     }
 
     private func fetchAppleTrack(id: Int64, country: String) async -> CatalogResult<CatalogLyrics.AppleTrack?> {
@@ -579,21 +597,21 @@ final class CompactLyrics: ObservableObject {
     }
 
     private func fetchLRCLIB(_ song: CatalogLyrics) async -> CatalogResult<[LyricCue]> {
-        var wordLookupFailedTemporarily = false
+        var wordLookupFailure: CatalogResult<[LyricCue]>?
         if let url = song.wordSearchURL {
             let result = await catalogData(url).decode { data in
                 try? JSONDecoder().decode([CatalogLyrics.Record].self, from: data)
             }
             guard !Task.isCancelled else { return .unavailable }
             if case .paused(let until) = result { return .paused(until: until) }
-            if case .temporaryFailure = result { wordLookupFailedTemporarily = true }
+            wordLookupFailure = result.incompleteSearch
             if case .found(let records) = result, let id = song.bestWordID(in: records),
                let recordURL = URL(string: "https://lrclib.net/api/get/\(id)") {
                 let record = await catalogData(recordURL).decode { data in
                     try? JSONDecoder().decode(CatalogLyrics.Record.self, from: data)
                 }
                 if case .paused(let until) = record { return .paused(until: until) }
-                if case .temporaryFailure = record { wordLookupFailedTemporarily = true }
+                wordLookupFailure = record.incompleteSearch
                 if case .found(let record) = record, record.id == id {
                     let cues = song.verifiedCues(in: record)
                     if !cues.isEmpty { return .found(cues) }
@@ -606,8 +624,8 @@ final class CompactLyrics: ObservableObject {
             guard let records = try? JSONDecoder().decode([CatalogLyrics.Record].self, from: data) else { return nil }
             return song.syncedCues(in: records)
         }
-        if case .found(let cues) = lines, cues.isEmpty && wordLookupFailedTemporarily {
-            return .temporaryFailure
+        if case .found(let cues) = lines, cues.isEmpty, let wordLookupFailure {
+            return wordLookupFailure
         }
         return lines
     }
@@ -652,7 +670,7 @@ final class CompactLyrics: ObservableObject {
         let data: Data
         let rawResponse: URLResponse
         do {
-            (data, rawResponse) = try await network.data(for: request)
+            (data, rawResponse) = try await requestData(request)
         } catch let error as URLError {
             switch error.code {
             case .timedOut, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed, .networkConnectionLost, .notConnectedToInternet:
@@ -668,16 +686,17 @@ final class CompactLyrics: ObservableObject {
         if response.statusCode == 429 || (response.statusCode == 503 && retryAfter != nil) {
             let header = retryAfter?.trimmingCharacters(in: .whitespaces) ?? ""
             if let seconds = Int(header), seconds >= 0 {
-                return .paused(until: Date().addingTimeInterval(Double(seconds)))
+                return .paused(until: now().addingTimeInterval(Double(seconds)))
             }
             let formatter = DateFormatter()
             formatter.locale = Locale(identifier: "en_US_POSIX")
             formatter.timeZone = TimeZone(secondsFromGMT: 0)
             formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss z"
-            return .paused(until: formatter.date(from: header) ?? Date().addingTimeInterval(60))
+            return .paused(until: formatter.date(from: header) ?? now().addingTimeInterval(60))
         }
         if [500, 502, 503, 504].contains(response.statusCode) { return .temporaryFailure }
-        guard response.statusCode == 200, data.count <= 1_000_000 else { return .unavailable }
+        guard response.statusCode == 200 else { return .unavailable }
+        guard data.count <= 1_000_000 else { return .invalidResponse }
         return .found(data)
     }
 
@@ -711,8 +730,8 @@ final class CompactLyrics: ObservableObject {
         let legacy = URL(string: "https://music.163.com/api/song/lyric?id=\(id)&lv=1")!
         let fallback = await catalogData(legacy).decode(decode)
         // An empty legacy response cannot establish a miss while the richer source is unreachable.
-        if case .found(let cues) = fallback, cues.isEmpty {
-            if case .temporaryFailure = result { return result }
+        if case .found(let cues) = fallback, cues.isEmpty, let failure = result.incompleteSearch {
+            return failure
         }
         return fallback
     }
@@ -731,13 +750,13 @@ final class CompactLyrics: ObservableObject {
             if width > 0 && !ready && line != .empty { line = .empty }
             return
         }
-        let now = Date()
-        let position = progress.position(at: now)
+        let instant = now()
+        let position = progress.position(at: instant)
         let next = cues.firstIndex { $0.time > position } ?? cues.endIndex
         let phrase = next > 0 ? cues[next - 1].phrase : .empty
         if line != phrase { line = phrase }
-        guard next < cues.endIndex, let delay = progress.timeUntilPosition(cues[next].time, at: now) else { return }
-        let fireAt = now.addingTimeInterval(max(0.015, delay))
+        guard next < cues.endIndex, let delay = progress.timeUntilPosition(cues[next].time, at: instant) else { return }
+        let fireAt = instant.addingTimeInterval(max(0.015, delay))
         let timer = Timer(fire: fireAt, interval: 0, repeats: false) { [weak self] _ in self?.refresh() }
         timer.tolerance = 0.015
         self.timer = timer
