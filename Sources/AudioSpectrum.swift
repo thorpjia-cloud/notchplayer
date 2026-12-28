@@ -1,6 +1,7 @@
 import AppKit
 import Accelerate
 import CoreAudio
+import Darwin
 
 // A short, overlapping FFT keeps bass resolution without visibly delaying transients.
 final class SpectrumAnalyzer {
@@ -110,43 +111,159 @@ final class AudioSpectrum: ObservableObject {
     private var generation = 0
     private var timer: Timer?
     private var visible = true
-    private var activeSource: String?
+    private var activeSource: SpectrumSource?
+    // These fields and the Core Audio listener live on captureQueue.
+    private var captureRequest = 0
+    private var processListener: AudioObjectPropertyListenerBlock?
+    private var processObject: AudioObjectID?
+    private var verifiedProcess = false
+    private var processStart: ProcessStart?
     private var previousTick = ProcessInfo.processInfo.systemUptime
 
-    func update(bundleID: String?, playing: Bool) {
-        let source = playing ? bundleID : nil
+    func update(source: SpectrumSource?, playing: Bool) {
+        let source = playing ? source : nil
         guard source != activeSource else { return }
         activeSource = source
         generation += 1
         let request = generation
         analyzer = nil
         startSmoothing()
-        status = source == nil ? "播放已暂停" : "正在连接音频；首次使用请允许系统音频录制"
+        status = source == nil ? "播放已暂停" : "正在连接音频"
         // Core Audio can wait for system consent; never block the notch's UI thread.
         captureQueue.async { [weak self] in
             guard let self else { return }
+            self.captureRequest = request
+            self.stopFollowingProcess()
             self.stopCapture()
             guard let source else { return }
-            do {
-                guard #available(macOS 14.2, *) else {
-                    throw CaptureError(operation: "实时频谱需要 macOS 14.2", code: -1)
+            guard #available(macOS 14.2, *) else {
+                self.publishCapture(nil, status: "实时频谱需要 macOS 14.2", request: request)
+                return
+            }
+            switch source {
+            case .application(let bundle):
+                self.connect(.application(bundle), owner: bundle, request: request)
+            case .reportedProcess(_, _, let pid):
+                guard let pid else {
+                    self.publishCapture(nil, status: "等待播放器报告音频进程", request: request)
+                    return
                 }
-                let analyzer = try self.startCapture(bundleID: source)
-                DispatchQueue.main.async {
-                    guard self.generation == request else { return }
-                    self.analyzer = analyzer
-                    self.status = "六段实时频谱：60–160 Hz · 160–400 Hz · 400–1k Hz · 1–2.5k Hz · 2.5–6.3k Hz · 6.3–16k Hz"
-                }
-            } catch {
-                self.stopCapture()
-                NSLog("notchplayer spectrum: %@", String(describing: error))
-                DispatchQueue.main.async {
-                    guard self.generation == request else { return }
-                    self.status = "音频频谱不可用；请检查系统设置中的系统音频录制权限，允许后暂停并重新播放"
-                }
+                self.followProcess(source, pid: pid, request: request)
             }
         }
     }
+
+    private enum TapTarget {
+        case application(String)
+        case process(AudioObjectID)
+    }
+
+    private struct ProcessStart: Equatable {
+        let seconds: UInt64
+        let microseconds: UInt64
+
+        init?(_ pid: pid_t) {
+            var info = proc_bsdinfo()
+            let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+            guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+            seconds = info.pbi_start_tvsec
+            microseconds = info.pbi_start_tvusec
+        }
+    }
+
+    private func publishCapture(_ analyzer: SpectrumAnalyzer?, status: String, request: Int) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.generation == request else { return }
+            self.analyzer = analyzer
+            if self.status != status { self.status = status }
+            if analyzer != nil { self.startSmoothing() }
+        }
+    }
+
+    @available(macOS 14.2, *)
+    private func connect(_ target: TapTarget, owner: String, request: Int) {
+        do {
+            let analyzer = try startCapture(target: target, owner: owner)
+            publishCapture(analyzer, status: "六段实时频谱：60–160 Hz · 160–400 Hz · 400–1k Hz · 1–2.5k Hz · 2.5–6.3k Hz · 6.3–16k Hz",
+                           request: request)
+        } catch {
+            stopCapture()
+            NSLog("notchplayer spectrum: %@", String(describing: error))
+            publishCapture(nil, status: "音频频谱不可用；请检查系统设置中的系统音频录制权限，允许后暂停并重新播放",
+                           request: request)
+        }
+    }
+
+    @available(macOS 14.2, *)
+    private func followProcess(_ source: SpectrumSource, pid: pid_t, request: Int) {
+        processStart = ProcessStart(pid)
+        var address = Self.address(kAudioHardwarePropertyProcessObjectList)
+        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.refreshProcess(source, pid: pid, request: request)
+        }
+        let result = AudioObjectAddPropertyListenerBlock(Self.audioSystem, &address, captureQueue, listener)
+        if result == noErr { processListener = listener }
+        refreshProcess(source, pid: pid, request: request)
+    }
+
+    @available(macOS 14.2, *)
+    private func refreshProcess(_ source: SpectrumSource, pid: pid_t, request: Int) {
+        guard captureRequest == request else { return }
+        let start = ProcessStart(pid)
+        let sameProcess = processStart.map { $0 == start } ?? true
+        let candidate = sameProcess ? Self.verifiedProcessObject(for: source, pid: pid) : nil
+        guard candidate != processObject || !verifiedProcess else { return }
+        let canBind = !verifiedProcess || processStart != nil
+        if processObject != nil { stopCapture() }
+        processObject = nil
+        guard canBind, let candidate else {
+            publishCapture(nil, status: "等待播放器音频进程", request: request)
+            return
+        }
+        processStart = processStart ?? start
+        processObject = candidate
+        verifiedProcess = true
+        connect(.process(candidate), owner: source.owner, request: request)
+    }
+
+    private static let audioSystem = AudioObjectID(kAudioObjectSystemObject)
+
+    private static func processObject(for pid: pid_t) -> AudioObjectID? {
+        var pid = pid
+        var object: AudioObjectID = 0
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        var address = Self.address(kAudioHardwarePropertyTranslatePIDToProcessObject)
+        let status = AudioObjectGetPropertyData(audioSystem, &address, UInt32(MemoryLayout<pid_t>.size), &pid, &size, &object)
+        return status == noErr && object != 0 ? object : nil
+    }
+
+    private static func verifiedProcessObject(for source: SpectrumSource, pid: pid_t) -> AudioObjectID? {
+        guard let object = processObject(for: pid) else { return nil }
+        var actualPID: pid_t = 0
+        var pidSize = UInt32(MemoryLayout<pid_t>.size)
+        var pidAddress = Self.address(kAudioProcessPropertyPID)
+        guard AudioObjectGetPropertyData(object, &pidAddress, 0, nil, &pidSize, &actualPID) == noErr else { return nil }
+        var bundle: Unmanaged<CFString>?
+        var bundleSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        var bundleAddress = Self.address(kAudioProcessPropertyBundleID)
+        let status = withUnsafeMutablePointer(to: &bundle) {
+            AudioObjectGetPropertyData(object, &bundleAddress, 0, nil, &bundleSize, $0)
+        }
+        guard status == noErr, let bundle else { return nil }
+        return source.verifiedObject(pid: actualPID, bundle: bundle.takeRetainedValue() as String, object: object)
+    }
+
+    private func stopFollowingProcess() {
+        if let processListener {
+            var address = Self.address(kAudioHardwarePropertyProcessObjectList)
+            AudioObjectRemovePropertyListenerBlock(Self.audioSystem, &address, captureQueue, processListener)
+        }
+        processListener = nil
+        processObject = nil
+        processStart = nil
+        verifiedProcess = false
+    }
+
     func setVisible(_ visible: Bool) {
         guard self.visible != visible else { return }
         self.visible = visible
@@ -171,7 +288,7 @@ final class AudioSpectrum: ObservableObject {
                 Self.smoothedLevel(value, toward: CGFloat(target[i]), over: dt)
             }
             if next != self.levels { self.levels = next }
-            if self.activeSource == nil && self.levels.allSatisfy({ $0 == 0 }) {
+            if self.analyzer == nil && self.levels.allSatisfy({ $0 == 0 }) {
                 self.timer?.invalidate(); self.timer = nil
             }
         }
@@ -185,7 +302,7 @@ final class AudioSpectrum: ObservableObject {
         return result < 0.001 ? 0 : result
     }
     @available(macOS 14.2, *)
-    private func startCapture(bundleID: String) throws -> SpectrumAnalyzer {
+    private func startCapture(target: TapTarget, owner: String) throws -> SpectrumAnalyzer {
         let description = CATapDescription()
         description.name = "notchplayer Music Spectrum"
         description.isPrivate = true
@@ -193,20 +310,19 @@ final class AudioSpectrum: ObservableObject {
         description.isMixdown = true
         description.isMono = false
         description.muteBehavior = .unmuted
-        if #available(macOS 26.0, *) {
-            description.bundleIDs = [bundleID]
-            description.isProcessRestoreEnabled = true
-        } else {
-            let objects = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).compactMap { app -> AudioObjectID? in
-                var pid = app.processIdentifier
-                var object: AudioObjectID = 0
-                var size = UInt32(MemoryLayout<AudioObjectID>.size)
-                var address = Self.address(kAudioHardwarePropertyTranslatePIDToProcessObject)
-                let result = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, UInt32(MemoryLayout<pid_t>.size), &pid, &size, &object)
-                return result == noErr && object != 0 ? object : nil
+        switch target {
+        case .process(let object):
+            description.processes = [object]
+        case .application(let bundle):
+            if #available(macOS 26.0, *) {
+                description.bundleIDs = [bundle]
+                description.isProcessRestoreEnabled = true
+            } else {
+                let objects = NSRunningApplication.runningApplications(withBundleIdentifier: bundle)
+                    .compactMap { Self.processObject(for: $0.processIdentifier) }
+                guard !objects.isEmpty else { throw CaptureError(operation: "查找播放器音频", code: -1) }
+                description.processes = objects
             }
-            guard !objects.isEmpty else { throw CaptureError(operation: "查找播放器音频", code: -1) }
-            description.processes = objects
         }
         try check(AudioHardwareCreateProcessTap(description, &tap), "创建音频 Tap")
         var format = AudioStreamBasicDescription()
@@ -233,7 +349,7 @@ final class AudioSpectrum: ObservableObject {
             analyzer.consume(input)
         }, "接入音频流")
         try check(AudioDeviceStart(device, io), "启动频谱")
-        NSLog("notchplayer spectrum: started source=%@ sampleRate=%.0f channels=%u", bundleID, format.mSampleRate, format.mChannelsPerFrame)
+        NSLog("notchplayer spectrum: started source=%@ processes=%u", owner, UInt32(description.processes.count))
         return analyzer
     }
     private func stopCapture() {
@@ -247,7 +363,12 @@ final class AudioSpectrum: ObservableObject {
     }
     func stop() {
         activeSource = nil; generation += 1; analyzer = nil
-        captureQueue.async { [self] in stopCapture() }
+        let request = generation
+        captureQueue.async { [self] in
+            captureRequest = request
+            stopFollowingProcess()
+            stopCapture()
+        }
         timer?.invalidate(); timer = nil
         levels = Array(repeating: 0, count: SpectrumAnalyzer.ranges.count)
     }

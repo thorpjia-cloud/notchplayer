@@ -6,7 +6,7 @@ import SwiftUI
 // Substitute the two audio boundaries only. No sound capture or device observer
 // is started while the real MediaService reads the temporary Perl fixture.
 final class AudioSpectrum {
-    func update(bundleID: String?, playing: Bool) {}
+    func update(source: SpectrumSource?, playing: Bool) {}
     func stop() {}
 }
 final class OutputVolume {

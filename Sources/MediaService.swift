@@ -39,6 +39,7 @@ final class MediaService: ObservableObject {
     @Published var duration: Double = 0
     @Published var error: String?
     private var bundleID = "com.apple.Music"
+    private var spectrumSource: SpectrumSource?
     private var elapsed: Double = 0
     private var timestamp = Date()
     private var rate: Double = 1
@@ -163,6 +164,7 @@ final class MediaService: ObservableObject {
             else {
                 artworkState.receive(value, now: ProcessInfo.processInfo.systemUptime)
                 let track = artworkState.track
+                updateSpectrum(from: value, compatible: track != nil, hasTrack: track != nil, playing: value["playing"] as? Bool ?? playing)
                 lyrics.update(track: track, duration: duration, metadata: value)
                 refreshArtwork()
             }
@@ -185,7 +187,7 @@ final class MediaService: ObservableObject {
         bundleID = value["parentApplicationBundleIdentifier"] as? String
             ?? value["bundleIdentifier"] as? String
             ?? (sameTimeline ? previousBundleID : "com.apple.Music")
-        spectrum.update(bundleID: bundleID, playing: playing)
+        updateSpectrum(from: value, compatible: sameTimeline, hasTrack: true, playing: playing)
         if bundleID != previousBundleID || source == "系统正在播放" {
             if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
                 assign(\.source, FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: ""))
@@ -218,13 +220,24 @@ final class MediaService: ObservableObject {
         session.observe(processID: application?.processIdentifier, hasTrack: true, playing: playing)
         assign(\.sessionActive, session.isActive)
     }
+    private func updateSpectrum(from value: [String: Any], compatible: Bool, hasTrack: Bool, playing: Bool) {
+        let parent = value["parentApplicationBundleIdentifier"] as? String
+        let bundle = value["bundleIdentifier"] as? String
+        let pid = (value["processIdentifier"] as? NSNumber).flatMap { Int32(exactly: $0.int64Value) }
+        spectrumSource = hasTrack
+            ? SpectrumSource.resolve(parent: parent, bundle: bundle, pid: pid, previous: spectrumSource, compatible: compatible)
+            : nil
+        spectrum.update(source: spectrumSource, playing: playing)
+    }
+
     private func clearPlayback() {
         lyrics.update(track: nil)
         assign(\.playing, false); assign(\.available, false)
         assign(\.title, "还没有正在播放的音乐"); assign(\.artist, "在你喜欢的播放器中播放一首歌")
         assign(\.album, ""); assign(\.duration, 0); resetArtwork()
         progress.update(elapsed: 0, timestamp: Date(), rate: 0, duration: duration, playing: false, available: false)
-        spectrum.update(bundleID: nil, playing: false)
+        spectrumSource = nil
+        spectrum.update(source: nil, playing: false)
     }
     private func resetArtwork() {
         if artworkState.track != nil || artwork != nil {
