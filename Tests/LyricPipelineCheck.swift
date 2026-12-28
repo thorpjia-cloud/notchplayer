@@ -156,6 +156,14 @@ struct LyricPipelineCheck {
         precondition(exact.verifiedCues(in: record(5)).count == 3)
         precondition(exact.syncedCues(in: [record(6), record(7, text: "[00:04]A conflict\n[00:12]Different")]).isEmpty)
 
+        var creditedInfo = metadata("Fixture. Song [feat. Test Orchestra]")
+        creditedInfo["album"] = "Fixture Album (feat. Test Orchestra) - Single"
+        let credited = CatalogLyrics(track: ArtworkState.Track(creditedInfo)!, duration: 200, metadata: creditedInfo)!
+        precondition(credited.verifiedCues(in: record(8)).count == 3)
+        precondition(credited.verifiedCues(in: record(9, album: "Fixture Album (feat. Another Orchestra)")).isEmpty)
+        precondition(credited.verifiedCues(in: record(10, album: "Fixture Album (feat. Test Orchestra) [Live]")).isEmpty)
+        precondition(credited.verifiedCues(in: record(11, album: "Fixture Album feat. Test Orchestra - Live")).isEmpty)
+
         position(5)
         _ = load(metadata("Locale Song (2026 Version)", id: "1001"))
         await waitFor("locale lookup and bounded retry") { lyrics.ready }

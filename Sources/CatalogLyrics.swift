@@ -257,8 +257,12 @@ struct CatalogLyrics: Hashable {
               Self.normalized(foundTitle.name) == Self.normalized(expectedTitle.name),
               Self.normalized(foundArtist.name) == Self.normalized(expectedArtist.name) else { return nil }
 
-        let expectedGuests = expectedTitle.guests.union(expectedArtist.guests)
-        let foundGuests = foundTitle.guests.union(foundArtist.guests)
+        // Storefronts can include a featured artist in the album suffix as well as
+        // in the song title. That credit is separate from the album's edition name.
+        let expectedAlbumCredits = Self.albumCredits(expectedAlbumLabel?.name ?? self.album)
+        let foundAlbumCredits = Self.albumCredits(foundAlbumLabel?.name ?? album)
+        let expectedGuests = expectedTitle.guests.union(expectedArtist.guests).union(expectedAlbumCredits.guests)
+        let foundGuests = foundTitle.guests.union(foundArtist.guests).union(foundAlbumCredits.guests)
         guard expectedGuests.isEmpty || foundGuests.isEmpty || expectedGuests == foundGuests else { return nil }
         let expectedAlbum = Self.normalized(self.album)
         var albumRank = 0
@@ -266,8 +270,8 @@ struct CatalogLyrics: Hashable {
             if Self.normalized(album) == expectedAlbum {
                 albumRank = 2
             } else {
-                let base = Self.albumNameWithoutEdition(expectedAlbumLabel?.name ?? self.album)
-                let candidate = Self.albumNameWithoutEdition(foundAlbumLabel?.name ?? album)
+                let base = Self.normalized(expectedAlbumCredits.name)
+                let candidate = Self.normalized(foundAlbumCredits.name)
                 guard !base.isEmpty, candidate == base else { return nil }
                 albumRank = 1
             }
@@ -309,9 +313,12 @@ struct CatalogLyrics: Hashable {
                                   with: "", options: .regularExpression)
     }
 
-    private static func credits(in text: String) -> (name: String, guests: Set<String>) {
-        let range = text.range(of: #"(?i)(?:\s*[\(\[]|\s+(?:[-–—]\s+)?)(?:feat(?:uring)?|ft)\.?\s+([^\[\]\(\)]+)(?:[\)\]]|$)"#,
-                               options: .regularExpression)
+    private static func credits(in text: String, albumSuffix: Bool = false) -> (name: String, guests: Set<String>) {
+        let guest = #"(?:feat(?:uring)?|ft)\.?\s+[^\[\]\(\)]+"#
+        let pattern = albumSuffix
+            ? #"(?i)\s*[\(\[]"# + guest + #"[\)\]]\s*$"#
+            : #"(?i)(?:\s*[\(\[]|\s+(?:[-–—]\s+)?)"# + guest + #"(?:[\)\]]|$)"#
+        let range = text.range(of: pattern, options: .regularExpression)
         guard let range else { return (text, []) }
         let credit = text[range].replacingOccurrences(of: #"(?i)^\s*[\(\[\-–—]?\s*(?:feat(?:uring)?|ft)\.?\s+"#,
                                                        with: "", options: .regularExpression)
@@ -320,9 +327,12 @@ struct CatalogLyrics: Hashable {
         return (text.replacingCharacters(in: range, with: "").trimmingCharacters(in: .whitespaces), Set(guests))
     }
 
-    private static func albumNameWithoutEdition(_ album: String) -> String {
-        normalized(withoutReleaseLabel(album).replacingOccurrences(of: #"(?i)\s*(?:[\(\[](?:exclusive edition|deluxe(?: edition)?|expanded edition|bonus tracks?|single|ep)[\)\]]|\s[-–—]\s*(?:single|ep))\s*$"#,
-                                              with: "", options: .regularExpression))
+    private static func albumCredits(_ album: String) -> (name: String, guests: Set<String>) {
+        let withoutEdition = withoutReleaseLabel(album).replacingOccurrences(
+            of: #"(?i)\s*(?:[\(\[](?:exclusive edition|deluxe(?: edition)?|expanded edition|bonus tracks?|single|ep)[\)\]]|\s[-–—]\s*(?:single|ep))\s*$"#,
+            with: "", options: .regularExpression
+        )
+        return credits(in: withoutEdition, albumSuffix: true)
     }
 
     private static func normalized(_ text: String) -> String {
