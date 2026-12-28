@@ -3,6 +3,10 @@ set -euo pipefail
 cd "${0:A:h:h}"
 zsh Tools/prepare-sparkle.sh
 APP_PATH="$PWD/dist/notchplayer.app"
+if [[ "$(/usr/libexec/PlistBuddy -c 'Print :NotchplayerLyricMonitorPreview' "$APP_PATH/Contents/Info.plist" 2>/dev/null || true)" == true ]]; then
+  print -u2 "Rebuild without NOTCHPLAYER_LYRIC_MONITOR_PREVIEW before packaging a release."
+  exit 1
+fi
 VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PATH/Contents/Info.plist")
 PACKAGE="notchplayer-$VERSION-macOS-arm64"
 [[ "$(xcrun lipo -archs "$APP_PATH/Contents/MacOS/notchplayer")" == arm64 ]]

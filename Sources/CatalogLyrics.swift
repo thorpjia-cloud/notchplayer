@@ -72,7 +72,7 @@ struct CatalogLyrics: Hashable {
         appleCatalogID = nil
     }
 
-    private static func supports(track: ArtworkState.Track, metadata: [String: Any], continuing: Bool = false) -> Bool {
+    static func supports(track: ArtworkState.Track, metadata: [String: Any], continuing: Bool = false) -> Bool {
         let source = metadata["parentApplicationBundleIdentifier"] as? String
             ?? metadata["bundleIdentifier"] as? String
             ?? (continuing ? track.source : nil)
@@ -163,6 +163,35 @@ struct CatalogLyrics: Hashable {
             }
         }
         return ids
+    }
+
+    private func plausibleForDiagnostics(title: String, duration: TimeInterval) -> Bool {
+        let expected = Self.credits(in: Self.remasterLabel(in: self.title)?.name ?? self.title).name
+        let reported = Self.credits(in: Self.remasterLabel(in: title)?.name ?? title).name
+        return abs(duration - self.duration) <= 0.15 && Self.normalized(reported) == Self.normalized(expected)
+    }
+
+    func hasPlausibleNetEaseCandidate(_ songs: [NetEaseSearch.Results.Song]) -> Bool {
+        songs.contains { plausibleForDiagnostics(title: $0.name, duration: Double($0.duration) / 1000) }
+    }
+
+    func diagnosticCandidates(_ records: [Record], summaryOnly: Bool = false) -> (filtered: Bool, explicitlyUntimed: Bool) {
+        var filtered = false
+        var explicitlyUntimed = false
+        for record in records {
+            guard let title = record.trackName, let duration = record.duration,
+                  plausibleForDiagnostics(title: title, duration: duration) else { continue }
+            if record.instrumental == true
+                || (!summaryOnly && record.syncedLyrics?.isEmpty != false && record.hasWordSync != true) {
+                if let artist = record.artistName,
+                   matchRank(title: title, artist: artist, album: record.albumName ?? "", duration: duration) != nil {
+                    explicitlyUntimed = true
+                }
+            } else if record.syncedLyrics?.isEmpty == false || record.hasWordSync == true {
+                filtered = true
+            }
+        }
+        return (filtered, explicitlyUntimed)
     }
 
     struct Record: Decodable {

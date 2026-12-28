@@ -47,7 +47,7 @@ swift=(xcrun swiftc -swift-version 5 -parse-as-library)
 "${swift[@]}" "$stage/NookModel.swift" "$stage/ArtworkJournal.swift" \
   Sources/ArtworkState.swift "$stage/MediaService.swift" Sources/ArtworkPalette.swift \
   Sources/HighResolutionArtwork.swift Sources/CompactLyrics.swift Sources/CatalogLyrics.swift \
-  Sources/LyricWordTiming.swift Sources/PlaybackSession.swift Sources/PlaybackProgress.swift \
+  Sources/LyricWordTiming.swift Sources/PlaybackSession.swift Sources/PlaybackProgress.swift Sources/LyricHealthMonitor.swift \
   Sources/PanelSwipe.swift Sources/NotchLayout.swift Sources/GlassMotion.swift \
   Tests/LyricDiagnosisCheck.swift -o "$fixture/MacOS/check"
 "$stage/session"

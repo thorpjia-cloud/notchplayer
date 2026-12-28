@@ -203,6 +203,7 @@ final class CompactLyrics: ObservableObject {
     private let progress: PlaybackProgress
     private let requestData: (URLRequest) async throws -> (Data, URLResponse)
     private let now: () -> Date
+    private var health: LyricHealthMonitor?
     private var track: Track?
     private var presentationTrack: ArtworkState.AlbumTrack?
     private var catalogIdentity: ArtworkState.Track?
@@ -213,31 +214,62 @@ final class CompactLyrics: ObservableObject {
     private var width: CGFloat = 0
     private var visible = false
     private var lookupVisible = false
-    private var request: Task<Void, Never>?
+    private var request: Task<Void, Never>? {
+        didSet {
+            lookupStartedAt = request == nil ? nil : now()
+            if request == nil { healthRetry = false }
+        }
+    }
+    private var lookupStartedAt: Date?
+    private var lookupRevision = UUID()
+    private var healthTrack = UUID()
+    private var cueOwner: UUID?
+    private var lineOwner: UUID?
+    private var healthTimeline: (revision: UUID, source: [LyricCue], phrases: [TimedPhrase])?
+    private var filteredMiss = false
+    private var knownUntimedMiss = false
+    private var healthProvider: LyricHealthMonitor.Provider?
+    private var healthStage: LyricHealthMonitor.Stage?
+    private var supportedHealthInput = false
+    private var healthTimer: Timer?
+    private var healthWake: Date?
+    private var healthRetry = false
+    private var checkingHealth = false
     private var timer: Timer?
     private struct CachedLookup {
         let cues: [LyricCue]
         let expires: Date
+        let filtered: Bool
+        let knownUntimed: Bool
     }
 
     private var cache: [CacheKey: CachedLookup] = [:]
     private var cues: [TimedPhrase] = []
 
-    convenience init(progress: PlaybackProgress, network: URLSession? = nil, now: @escaping () -> Date = Date.init) {
+    convenience init(progress: PlaybackProgress, network: URLSession? = nil, now: @escaping () -> Date = Date.init,
+                     health: LyricHealthMonitor? = LyricHealthMonitor.preview()) {
         let session = network ?? Self.defaultNetwork
-        self.init(progress: progress, now: now, requestData: { try await session.data(for: $0) })
+        self.init(progress: progress, now: now, health: health, requestData: { try await session.data(for: $0) })
     }
 
-    init(progress: PlaybackProgress, now: @escaping () -> Date = Date.init,
+    init(progress: PlaybackProgress, now: @escaping () -> Date = Date.init, health: LyricHealthMonitor? = nil,
          requestData: @escaping (URLRequest) async throws -> (Data, URLResponse)) {
         self.progress = progress
         self.requestData = requestData
         self.now = now
+        self.health = health
+    }
+
+    deinit {
+        timer?.invalidate()
+        healthTimer?.invalidate()
+        request?.cancel()
     }
 
     func setTrackHidden(_ hidden: Bool) {
         guard hiddenForTrack != hidden else { return }
         hiddenForTrack = hidden
+        checkHealth()
     }
 
     private func samePresentationTrack(_ previous: ArtworkState.AlbumTrack, _ next: ArtworkState.AlbumTrack) -> Bool {
@@ -253,6 +285,7 @@ final class CompactLyrics: ObservableObject {
     }
 
     func setPresentation(width: CGFloat, visible: Bool, lookupVisible: Bool? = nil) {
+        defer { checkHealth() }
         let lookupVisible = lookupVisible ?? visible
         let resized = self.width != width
         self.width = width
@@ -271,11 +304,14 @@ final class CompactLyrics: ObservableObject {
     }
 
     func update(track: ArtworkState.Track?, duration: Double = 0, metadata: [String: Any] = [:]) {
+        defer { checkHealth() }
         var resetHidden = false
         if let track {
             let next = ArtworkState.AlbumTrack(track: track, duration: duration)
             if let previous = presentationTrack {
                 resetHidden = !samePresentationTrack(previous, next)
+            } else {
+                healthTrack = UUID()
             }
             presentationTrack = next
         } else if metadata.isEmpty {
@@ -305,16 +341,29 @@ final class CompactLyrics: ObservableObject {
         }
         if case .catalog = candidate { catalogIdentity = track }
         else { catalogIdentity = nil }
+        if resetHidden { healthTrack = UUID() }
         if self.track != candidate {
             self.track = candidate
+            lookupRevision = UUID()
+            healthTimeline = nil
+            filteredMiss = false
+            knownUntimedMiss = false
+            healthProvider = nil
+            healthStage = nil
             updateHint()
             request?.cancel()
             request = nil
             nextLookup = .distantPast
             if line != .empty { line = .empty }
+            lineOwner = nil
             setCues([])
         } else {
             refresh()
+        }
+        if health != nil {
+            supportedHealthInput = candidate != nil
+                || (track.map { CatalogLyrics.supports(track: $0, metadata: metadata) } ?? false)
+            if supportedHealthInput && candidate == nil { healthStage = .incompleteMetadata }
         }
         if resetHidden { setTrackHidden(false) }
         if cues.isEmpty { load() }
@@ -332,53 +381,68 @@ final class CompactLyrics: ObservableObject {
     private func load() {
         guard width > 0, let track else { setCues([]); return }
         guard request == nil, now() >= nextLookup else { return }
+        let revision = lookupRevision
         if case .catalog(let song) = track {
             guard lookupVisible else { return }
             let key = CacheKey.catalog(song)
             if let saved = cachedCues(for: key), let entry = cache[key] {
-                applyLookup(saved, expires: entry.expires)
+                applyLookup(saved, expires: entry.expires, filtered: entry.filtered, knownUntimed: entry.knownUntimed)
                 return
             }
             request = Task { @MainActor [weak self] in
-                await self?.loadCatalog(song, track: track, key: key)
+                await self?.loadCatalog(song, track: track, key: key, revision: revision)
             }
             return
         }
         guard case .netEase(let song) = track else { return }
+        if let until = catalogPausedUntil[.netEase], now() < until {
+            nextLookup = max(nextLookup, until)
+            healthProvider = .netEase
+            healthStage = .rateLimited
+            return
+        }
         request = Task { @MainActor [weak self] in
             let id = await Task.detached(priority: .utility) {
                 HighResolutionArtwork.netEaseTrackID(track: song.track, duration: song.duration)
             }.value
-            guard !Task.isCancelled, let self, self.track == track else { return }
+            guard !Task.isCancelled, let self, self.track == track, self.lookupRevision == revision else { return }
             if let id, let saved = self.cachedCues(for: .netEase(id)), let entry = self.cache[.netEase(id)] {
                 self.request = nil
-                self.applyLookup(saved, expires: entry.expires)
+                self.applyLookup(saved, expires: entry.expires, filtered: entry.filtered, knownUntimed: entry.knownUntimed)
                 return
             }
             guard let id, id != "0", !id.isEmpty, id.utf8.count <= 20,
                   id.utf8.allSatisfy({ (48...57).contains($0) }) else {
+                self.healthProvider = .netEase
+                self.healthStage = .missingNativeID
                 self.finishLookup(nil, key: nil)
                 return
             }
-            let response = await self.fetchNetEaseID(id, duration: song.duration)
-            guard !Task.isCancelled, self.track == track else { return }
+            let evidence = self.health?.active(at: self.now()) == true ? LookupEvidence() : nil
+            let response = await self.fetchNetEaseID(id, duration: song.duration, evidence: evidence)
+            guard !Task.isCancelled, self.track == track, self.lookupRevision == revision else { return }
+            self.healthProvider = .netEase
+            self.healthStage = response.failureStage
             if case .found(let cues) = response {
-                self.finishLookup(cues, key: .netEase(id))
+                self.finishLookup(cues, key: .netEase(id), knownUntimed: evidence?.explicitlyUntimed == true)
             } else {
+                if case .paused(let end) = response { self.catalogPausedUntil[.netEase] = end }
                 self.finishLookup(nil, key: nil)
                 if case .paused(let end) = response { self.nextLookup = max(self.nextLookup, end) }
+                self.checkHealth()
             }
         }
     }
 
-    private func finishLookup(_ result: [LyricCue]?, key: CacheKey?) {
+    private func finishLookup(_ result: [LyricCue]?, key: CacheKey?, filtered: Bool = false, knownUntimed: Bool = false) {
         request = nil
         guard let result, let key else {
             // Retry on a subsequent media update, without running another poller.
             nextLookup = now().addingTimeInterval(10)
+            checkHealth()
             return
         }
-        publishLookup(result, key: key)
+        publishLookup(result, key: key, filtered: filtered, knownUntimed: knownUntimed)
     }
 
     private func cachedCues(for key: CacheKey) -> [LyricCue]? {
@@ -386,25 +450,33 @@ final class CompactLyrics: ObservableObject {
         return entry.cues
     }
 
-    private func publishLookup(_ result: [LyricCue], key: CacheKey) {
+    private func publishLookup(_ result: [LyricCue], key: CacheKey, filtered: Bool = false, knownUntimed: Bool = false) {
         if cache[key] == nil && cache.count >= 24 { cache.removeAll(keepingCapacity: true) }
         // A provider can add timed lyrics later. Age misses out on subsequent playback events.
         let expires = result.isEmpty ? now().addingTimeInterval(600) : .distantFuture
-        cache[key] = CachedLookup(cues: result, expires: expires)
-        applyLookup(result, expires: expires)
+        cache[key] = CachedLookup(cues: result, expires: expires, filtered: filtered, knownUntimed: knownUntimed)
+        applyLookup(result, expires: expires, filtered: filtered, knownUntimed: knownUntimed)
     }
 
-    private func applyLookup(_ result: [LyricCue], expires: Date) {
+    private func applyLookup(_ result: [LyricCue], expires: Date, filtered: Bool, knownUntimed: Bool) {
+        filteredMiss = result.isEmpty && filtered
+        knownUntimedMiss = result.isEmpty && knownUntimed
+        healthStage = result.isEmpty ? (knownUntimed ? .noTimedLyrics : filtered ? .rejectedCandidate : .noCandidate) : nil
         if let track { lastAvailability = (track, !result.isEmpty) }
         updateHint()
         nextLookup = result.isEmpty ? expires : .distantPast
-        setCues(width > 0 ? split(result) : [])
+        let phrases = width > 0 ? split(result) : []
+        if health?.active(at: now()) == true, !phrases.isEmpty {
+            healthTimeline = (lookupRevision, result, phrases)
+        }
+        setCues(phrases)
     }
 
     private enum CatalogProvider: CaseIterable, Hashable { case lrclib, netEase }
 
     private enum CatalogResult<Value> {
         case found(Value)
+        case timedOut
         case temporaryFailure
         case paused(until: Date)
         case invalidResponse
@@ -412,7 +484,7 @@ final class CompactLyrics: ObservableObject {
 
         func recoveryDate(at now: Date) -> Date? {
             switch self {
-            case .temporaryFailure: return now.addingTimeInterval(2)
+            case .timedOut, .temporaryFailure: return now.addingTimeInterval(2)
             case .paused(let date): return max(date, now.addingTimeInterval(1))
             default: return nil
             }
@@ -420,15 +492,28 @@ final class CompactLyrics: ObservableObject {
 
         var incompleteSearch: CatalogResult<[LyricCue]>? {
             switch self {
+            case .timedOut: return .timedOut
             case .temporaryFailure: return .temporaryFailure
             case .invalidResponse: return .invalidResponse
             default: return nil
             }
         }
 
+        var failureStage: LyricHealthMonitor.Stage? {
+            switch self {
+            case .timedOut: return .timeout
+            case .temporaryFailure: return .temporarilyUnavailable
+            case .paused: return .rateLimited
+            case .invalidResponse: return .invalidResponse
+            case .unavailable: return .unavailable
+            case .found: return nil
+            }
+        }
+
         func decode<Decoded>(_ transform: (Value) -> Decoded?) -> CatalogResult<Decoded> {
             switch self {
             case .found(let value): return transform(value).map(CatalogResult<Decoded>.found) ?? .invalidResponse
+            case .timedOut: return .timedOut
             case .temporaryFailure: return .temporaryFailure
             case .paused(let date): return .paused(until: date)
             case .invalidResponse: return .invalidResponse
@@ -443,23 +528,37 @@ final class CompactLyrics: ObservableObject {
         var lines: [LyricCue]?
     }
 
+    // Request-local only. Provider evidence never stores catalog identifiers or text.
+    private final class LookupEvidence {
+        var filteredProvider: LyricHealthMonitor.Provider?
+        var explicitlyUntimed = false
+        var suspiciousMiss: Bool { filteredProvider != nil && !explicitlyUntimed }
+    }
+
     @MainActor
     private func searchCatalog(_ song: CatalogLyrics, providers: [CatalogProvider], track: Track,
-                               key: CacheKey, keeping lines: [LyricCue]?) async -> CatalogSearch? {
+                               key: CacheKey, revision: UUID, evidence: LookupEvidence?,
+                               keeping lines: [LyricCue]?) async -> CatalogSearch? {
         var search = CatalogSearch(lines: lines)
         for provider in providers {
-            guard !Task.isCancelled, self.track == track else { return nil }
+            guard !Task.isCancelled, self.track == track, lookupRevision == revision else { return nil }
             guard lookupVisible else { request = nil; return nil }
             if let until = catalogPausedUntil[provider], until > now() {
+                healthProvider = provider == .lrclib ? .lrclib : .netEase
+                healthStage = .rateLimited
                 search.retries[provider] = until
                 continue
             }
             let result: CatalogResult<[LyricCue]>
             switch provider {
-            case .lrclib: result = await fetchLRCLIB(song)
-            case .netEase: result = await fetchNetEaseCatalog(song)
+            case .lrclib: result = await fetchLRCLIB(song, evidence: evidence)
+            case .netEase: result = await fetchNetEaseCatalog(song, evidence: evidence)
             }
-            guard !Task.isCancelled, self.track == track else { return nil }
+            guard !Task.isCancelled, self.track == track, lookupRevision == revision else { return nil }
+            if let stage = result.failureStage {
+                healthProvider = provider == .lrclib ? .lrclib : .netEase
+                healthStage = stage
+            }
             switch result {
             case .found(let cues) where cues.isEmpty:
                 search.misses.insert(provider)
@@ -479,7 +578,7 @@ final class CompactLyrics: ObservableObject {
             case .paused(let until):
                 catalogPausedUntil[provider] = until
                 search.retries[provider] = result.recoveryDate(at: now())
-            case .temporaryFailure:
+            case .timedOut, .temporaryFailure:
                 search.retries[provider] = result.recoveryDate(at: now())
             case .invalidResponse, .unavailable:
                 break
@@ -489,7 +588,8 @@ final class CompactLyrics: ObservableObject {
     }
 
     @MainActor
-    private func loadCatalog(_ song: CatalogLyrics, track: Track, key: CacheKey) async {
+    private func loadCatalog(_ song: CatalogLyrics, track: Track, key: CacheKey, revision: UUID) async {
+        let evidence = health?.active(at: now()) == true ? LookupEvidence() : nil
         let allProviders = CatalogProvider.allCases
         var providers = allProviders
         var originalMisses = Set<CatalogProvider>()
@@ -502,7 +602,8 @@ final class CompactLyrics: ObservableObject {
         var lines: [LyricCue]?
 
         for pass in 0...1 {
-            guard let original = await searchCatalog(song, providers: providers, track: track, key: key,
+            guard let original = await searchCatalog(song, providers: providers, track: track, key: key, revision: revision,
+                                                     evidence: evidence,
                                                      keeping: lines) else { return }
             originalMisses.formUnion(original.misses)
             lines = original.lines
@@ -514,8 +615,12 @@ final class CompactLyrics: ObservableObject {
                     appleRetryAt = appleCatalogPausedUntil
                 } else {
                     let result = await fetchLocalizedAppleSong(song, id: appleID)
-                    guard !Task.isCancelled, self.track == track else { return }
+                    guard !Task.isCancelled, self.track == track, lookupRevision == revision else { return }
                     if case .paused(let until) = result { appleCatalogPausedUntil = until }
+                    if let stage = result.failureStage {
+                        healthProvider = .appleCatalog
+                        healthStage = stage
+                    }
                     localized = result
                     appleRetryAt = result.recoveryDate(at: now())
                 }
@@ -529,7 +634,8 @@ final class CompactLyrics: ObservableObject {
                     originalMisses.contains(provider)
                         && (!alternateChecked.contains(provider) || retryAlternate.contains(provider))
                 }
-                guard let search = await searchCatalog(alternate, providers: eligible, track: track, key: key,
+                guard let search = await searchCatalog(alternate, providers: eligible, track: track, key: key, revision: revision,
+                                                       evidence: evidence,
                                                        keeping: lines) else { return }
                 alternateChecked.formUnion(eligible)
                 alternateMisses.formUnion(search.misses)
@@ -549,15 +655,17 @@ final class CompactLyrics: ObservableObject {
             retryAlternate = Set(localizedRetries.keys)
         }
 
-        guard !Task.isCancelled, self.track == track else { return }
+        guard !Task.isCancelled, self.track == track, lookupRevision == revision else { return }
         if let lines {
             finishLookup(lines, key: key)
         } else if originalMisses.count != allProviders.count {
             deferCatalogLookup()
         } else if appleID == nil {
-            finishLookup([], key: key)
+            healthProvider = evidence?.filteredProvider
+            finishLookup([], key: key, filtered: evidence?.suspiciousMiss == true, knownUntimed: evidence?.explicitlyUntimed == true)
         } else if case .found(let alternate) = localized, alternate == nil || alternateMisses.count == allProviders.count {
-            finishLookup([], key: key)
+            healthProvider = evidence?.filteredProvider
+            finishLookup([], key: key, filtered: evidence?.suspiciousMiss == true, knownUntimed: evidence?.explicitlyUntimed == true)
         } else {
             // An incomplete metadata or provider lookup is not a confirmed absence.
             deferCatalogLookup(until: appleCatalogPausedUntil)
@@ -568,6 +676,7 @@ final class CompactLyrics: ObservableObject {
         // After the bounded retry, wait for a playback or presentation event and honor backoff.
         request = nil
         nextLookup = max(now().addingTimeInterval(30), earliest)
+        checkHealth()
     }
 
     private func fetchAppleTrack(id: Int64, country: String) async -> CatalogResult<CatalogLyrics.AppleTrack?> {
@@ -596,7 +705,7 @@ final class CompactLyrics: ObservableObject {
         return .found(nil)
     }
 
-    private func fetchLRCLIB(_ song: CatalogLyrics) async -> CatalogResult<[LyricCue]> {
+    private func fetchLRCLIB(_ song: CatalogLyrics, evidence: LookupEvidence?) async -> CatalogResult<[LyricCue]> {
         var wordLookupFailure: CatalogResult<[LyricCue]>?
         if let url = song.wordSearchURL {
             let result = await catalogData(url).decode { data in
@@ -605,6 +714,11 @@ final class CompactLyrics: ObservableObject {
             guard !Task.isCancelled else { return .unavailable }
             if case .paused(let until) = result { return .paused(until: until) }
             wordLookupFailure = result.incompleteSearch
+            if case .found(let records) = result, let evidence {
+                let flags = song.diagnosticCandidates(records, summaryOnly: true)
+                if flags.filtered { evidence.filteredProvider = .lrclib }
+                evidence.explicitlyUntimed = evidence.explicitlyUntimed || flags.explicitlyUntimed
+            }
             if case .found(let records) = result, let id = song.bestWordID(in: records),
                let recordURL = URL(string: "https://lrclib.net/api/get/\(id)") {
                 let record = await catalogData(recordURL).decode { data in
@@ -622,6 +736,11 @@ final class CompactLyrics: ObservableObject {
         guard let url = song.searchURL else { return .unavailable }
         let lines: CatalogResult<[LyricCue]> = await catalogData(url).decode { data in
             guard let records = try? JSONDecoder().decode([CatalogLyrics.Record].self, from: data) else { return nil }
+            if let evidence {
+                let flags = song.diagnosticCandidates(records)
+                if flags.filtered { evidence.filteredProvider = .lrclib }
+                evidence.explicitlyUntimed = evidence.explicitlyUntimed || flags.explicitlyUntimed
+            }
             return song.syncedCues(in: records)
         }
         if case .found(let cues) = lines, cues.isEmpty, let wordLookupFailure {
@@ -630,34 +749,37 @@ final class CompactLyrics: ObservableObject {
         return lines
     }
 
-    private func fetchNetEaseIDs(_ song: CatalogLyrics, includeArtist: Bool) async -> CatalogResult<[Int]> {
+    private func fetchNetEaseIDs(_ song: CatalogLyrics, includeArtist: Bool, evidence: LookupEvidence?) async -> CatalogResult<[Int]> {
         guard let url = song.netEaseSearchURL(includeArtist: includeArtist) else { return .unavailable }
         return await catalogData(url).decode { data in
             guard let response = try? JSONDecoder().decode(CatalogLyrics.NetEaseSearch.self, from: data),
                   response.code == 200 else { return nil }
-            return song.bestNetEaseIDs(in: response.result?.songs ?? [])
+            let songs = response.result?.songs ?? []
+            let ids = song.bestNetEaseIDs(in: songs)
+            if ids.isEmpty, let evidence, song.hasPlausibleNetEaseCandidate(songs) { evidence.filteredProvider = .netEase }
+            return ids
         }
     }
 
-    private func fetchNetEaseCatalog(_ song: CatalogLyrics) async -> CatalogResult<[LyricCue]> {
-        var search = await fetchNetEaseIDs(song, includeArtist: true)
+    private func fetchNetEaseCatalog(_ song: CatalogLyrics, evidence: LookupEvidence?) async -> CatalogResult<[LyricCue]> {
+        var search = await fetchNetEaseIDs(song, includeArtist: true, evidence: evidence)
         // A combined query can omit the exact track from the result window. Broaden
         // discovery only when there were no matches and the edition can be checked.
         if case .found(let ids) = search, ids.isEmpty, !song.album.isEmpty, !Task.isCancelled {
-            search = await fetchNetEaseIDs(song, includeArtist: false)
+            search = await fetchNetEaseIDs(song, includeArtist: false, evidence: evidence)
         }
         guard case .found(let ids) = search else { return search.decode { _ in nil } }
         // Keep the request budget and never use the fallback to resolve ambiguity.
-        guard ids.count <= 2 else { return .found([]) }
+        guard ids.count <= 2 else { evidence?.filteredProvider = .netEase; return .found([]) }
 
         var best: [LyricCue] = []
         for id in ids {
             guard !Task.isCancelled else { return .unavailable }
-            let response = await fetchNetEaseID(String(id), duration: song.duration).decode { song.netEaseCues($0) }
+            let response = await fetchNetEaseID(String(id), duration: song.duration, evidence: evidence).decode { song.netEaseCues($0) }
             guard case .found(let cues) = response else { return response }
             guard !cues.isEmpty else { continue }
             // Equal-ranked releases are safe only when they agree on the synchronized data.
-            if !best.isEmpty && cues != best { return .found([]) }
+            if !best.isEmpty && cues != best { evidence?.filteredProvider = .netEase; return .found([]) }
             best = cues
         }
         return .found(best)
@@ -673,7 +795,9 @@ final class CompactLyrics: ObservableObject {
             (data, rawResponse) = try await requestData(request)
         } catch let error as URLError {
             switch error.code {
-            case .timedOut, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed, .networkConnectionLost, .notConnectedToInternet:
+            case .timedOut:
+                return .timedOut
+            case .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed, .networkConnectionLost, .notConnectedToInternet:
                 return .temporaryFailure
             default:
                 return .unavailable
@@ -716,10 +840,11 @@ final class CompactLyrics: ObservableObject {
         }
     }
 
-    private func fetchNetEaseID(_ id: String, duration: TimeInterval) async -> CatalogResult<[LyricCue]> {
+    private func fetchNetEaseID(_ id: String, duration: TimeInterval, evidence: LookupEvidence? = nil) async -> CatalogResult<[LyricCue]> {
         func decode(_ data: Data) -> [LyricCue]? {
             guard let result = try? JSONDecoder().decode(NetEaseLyricResponse.self, from: data),
                   result.code == 200 else { return nil }
+            if result.nolyric == true { evidence?.explicitlyUntimed = true }
             return result.cues(duration: duration)
         }
         let newer = URL(string: "https://music.163.com/api/song/lyric/v1?id=\(id)&lv=-1&yv=0")!
@@ -738,28 +863,128 @@ final class CompactLyrics: ObservableObject {
 
     private func setCues(_ cues: [TimedPhrase]) {
         self.cues = cues
+        cueOwner = cues.isEmpty ? nil : lookupRevision
         if ready != !cues.isEmpty { ready = !cues.isEmpty }
         refresh()
     }
 
     private func refresh() {
+        defer { checkHealth() }
         timer?.invalidate()
         timer = nil
         guard visible, !cues.isEmpty else {
             // Keep the last phrase in the outgoing view while the wing closes. Scheduling is stopped.
-            if width > 0 && !ready && line != .empty { line = .empty }
+            if width > 0 && !ready && line != .empty { line = .empty; lineOwner = nil }
             return
         }
         let instant = now()
         let position = progress.position(at: instant)
         let next = cues.firstIndex { $0.time > position } ?? cues.endIndex
         let phrase = next > 0 ? cues[next - 1].phrase : .empty
+        lineOwner = cueOwner
         if line != phrase { line = phrase }
         guard next < cues.endIndex, let delay = progress.timeUntilPosition(cues[next].time, at: instant) else { return }
         let fireAt = instant.addingTimeInterval(max(0.015, delay))
         let timer = Timer(fire: fireAt, interval: 0, repeats: false) { [weak self] _ in self?.refresh() }
         timer.tolerance = 0.015
         self.timer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func checkHealth() {
+        guard let health, !checkingHealth else { return }
+        checkingHealth = true
+        let instant = now()
+        let position = progress.position(at: instant)
+        let hasPlayback = width > 0 && visible && lookupVisible && !hiddenForTrack && supportedHealthInput
+            && progress.isAdvancing && (progress.duration == 0 || position < progress.duration)
+        if healthRetry && (!hasPlayback || !health.active(at: instant)) {
+            request?.cancel()
+            request = nil
+            nextLookup = max(nextLookup, instant.addingTimeInterval(30))
+        }
+        if instant >= health.trial.end {
+            self.health = nil
+            healthTimeline = nil
+            checkingHealth = false
+            scheduleHealth(at: nil)
+            return
+        }
+        let reference = healthTimeline?.revision == lookupRevision ? healthTimeline : nil
+        let expectedTimeline = hasPlayback ? (cues.isEmpty ? reference?.phrases ?? [] : cues) : []
+        let expected = expectedTimeline.last { $0.time <= position }?.phrase ?? .empty
+        let next = expectedTimeline.first { $0.time > position }
+        let delay = next.flatMap { progress.timeUntilPosition($0.time, at: instant) }
+        let lookup: LyricHealthMonitor.Lookup
+        if ready { lookup = .loaded }
+        else if request != nil { lookup = .requesting }
+        else if filteredMiss { lookup = .filteredCandidates }
+        else if let lastAvailability, lastAvailability.track == track, !lastAvailability.hasLyrics {
+            lookup = knownUntimedMiss ? .noMatch : .unverifiedEmpty
+        }
+        else { lookup = nextLookup > instant ? .retrying : .waiting }
+        let stale = (cueOwner.map { $0 != lookupRevision } ?? false)
+            || (!line.text.isEmpty && lineOwner != lookupRevision)
+        let canRetryAt = track == nil ? Date.distantFuture
+            : lookupStartedAt?.addingTimeInterval(75) ?? (filteredMiss ? instant : nextLookup)
+        let source: LyricHealthMonitor.Source
+        switch presentationTrack?.track.source {
+        case ArtworkState.Track.netEaseSource: source = .netEase
+        case "com.apple.Music": source = .appleMusic
+        case "com.spotify.client": source = .spotify
+        default: source = .unknown
+        }
+        let sample = LyricHealthMonitor.Sample(
+            track: supportedHealthInput ? healthTrack : nil, eligible: hasPlayback, position: position, lookup: lookup,
+            ready: ready, showingText: !line.text.isEmpty, expectsText: !expected.text.isEmpty,
+            hasReference: reference != nil, matchesTimeline: line == expected, stale: stale,
+            nextCueCheck: delay.map { instant.addingTimeInterval($0 + 0.65) }, recoveryAllowedAt: canRetryAt,
+            source: source, provider: healthProvider, stage: healthStage
+        )
+        let decision = health.evaluate(sample, at: instant)
+        if let recovery = decision.recovery {
+            switch recovery {
+            case .restoreTimeline:
+                if let reference { setCues(split(reference.source)) }
+            case .refreshLine:
+                refresh()
+            case .discardStale:
+                line = .empty
+                lineOwner = nil
+                if let reference { setCues(split(reference.source)) }
+                else {
+                    setCues([])
+                    load()
+                    healthRetry = request != nil
+                }
+            case .retryLookup:
+                request?.cancel()
+                request = nil
+                if filteredMiss, let key = track?.cacheKey { cache[key] = nil }
+                filteredMiss = false
+                nextLookup = .distantPast
+                load()
+                healthRetry = request != nil
+            }
+        }
+        checkingHealth = false
+        let wake = hasPlayback && health.active(at: instant)
+            ? min(decision.wake ?? health.trial.end, health.trial.end) : decision.wake
+        scheduleHealth(at: decision.recovery == nil ? wake : instant.addingTimeInterval(0.03))
+    }
+
+    private func scheduleHealth(at next: Date?) {
+        if let next, let healthWake, abs(next.timeIntervalSince(healthWake)) < 0.10 { return }
+        healthTimer?.invalidate()
+        healthTimer = nil
+        healthWake = next
+        guard let next else { return }
+        let timer = Timer(fire: next, interval: 0, repeats: false) { [weak self] _ in
+            self?.healthWake = nil
+            self?.checkHealth()
+        }
+        healthTimer = timer
+        timer.tolerance = 0.10
         RunLoop.main.add(timer, forMode: .common)
     }
 

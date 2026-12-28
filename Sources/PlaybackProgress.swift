@@ -12,6 +12,8 @@ final class PlaybackProgress: ObservableObject {
     private var available = false
     private var visible = false
     private var ticker: Timer?
+    var isAdvancing: Bool { playing && available && rate > 0 && rate.isFinite }
+
 
     func update(elapsed: Double, timestamp: Date, rate: Double, duration: Double, playing: Bool, available: Bool) {
         self.elapsed = elapsed; self.timestamp = timestamp; self.rate = rate
