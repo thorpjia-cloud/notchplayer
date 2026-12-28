@@ -194,12 +194,18 @@ final class CompactLyrics: ObservableObject {
     private var lastAvailability: (track: Track, hasLyrics: Bool)?
     private var nextLookup = Date.distantPast
     private var catalogPausedUntil: [CatalogProvider: Date] = [:]
+    private var appleCatalogPausedUntil = Date.distantPast
     private var width: CGFloat = 0
     private var visible = false
     private var lookupVisible = false
     private var request: Task<Void, Never>?
     private var timer: Timer?
-    private var cache: [CacheKey: [LyricCue]] = [:]
+    private struct CachedLookup {
+        let cues: [LyricCue]
+        let expires: Date
+    }
+
+    private var cache: [CacheKey: CachedLookup] = [:]
     private var cues: [TimedPhrase] = []
 
     init(progress: PlaybackProgress) { self.progress = progress }
@@ -224,10 +230,6 @@ final class CompactLyrics: ObservableObject {
     func setPresentation(width: CGFloat, visible: Bool, lookupVisible: Bool? = nil) {
         let lookupVisible = lookupVisible ?? visible
         let resized = self.width != width
-        let revealed = lookupVisible && !self.lookupVisible
-        if revealed, case .catalog = track, let key = track?.cacheKey, cache[key] == nil {
-            nextLookup = .distantPast
-        }
         self.width = width
         self.visible = visible
         self.lookupVisible = lookupVisible
@@ -259,7 +261,13 @@ final class CompactLyrics: ObservableObject {
             if $0.source == ArtworkState.Track.netEaseSource {
                 return .netEase(ArtworkState.AlbumTrack(track: $0, duration: duration))
             }
-            if let song = CatalogLyrics(track: $0, duration: duration, metadata: metadata) {
+            let knownAppleID: Int64?
+            if case .catalog(let previous) = self.track, catalogIdentity == $0 {
+                knownAppleID = previous.appleCatalogID
+            } else {
+                knownAppleID = nil
+            }
+            if let song = CatalogLyrics(track: $0, duration: duration, metadata: metadata, knownAppleCatalogID: knownAppleID) {
                 return .catalog(song)
             }
             // Preserve the last validated lookup only when playback still identifies the same song.
@@ -290,7 +298,7 @@ final class CompactLyrics: ObservableObject {
     private func updateHint() {
         let available = track.map { candidate in
             if let lastAvailability, lastAvailability.track == candidate { return lastAvailability.hasLyrics }
-            if let key = candidate.cacheKey, let saved = cache[key] { return !saved.isEmpty }
+            if let key = candidate.cacheKey, let saved = cachedCues(for: key) { return !saved.isEmpty }
             return true
         } ?? false
         if canHint != available { canHint = available }
@@ -302,8 +310,8 @@ final class CompactLyrics: ObservableObject {
         if case .catalog(let song) = track {
             guard lookupVisible else { return }
             let key = CacheKey.catalog(song)
-            if let saved = cache[key] {
-                finishLookup(saved, key: key)
+            if let saved = cachedCues(for: key), let entry = cache[key] {
+                applyLookup(saved, expires: entry.expires)
                 return
             }
             request = Task { @MainActor [weak self] in
@@ -317,8 +325,9 @@ final class CompactLyrics: ObservableObject {
                 HighResolutionArtwork.netEaseTrackID(track: song.track, duration: song.duration)
             }.value
             guard !Task.isCancelled, let self, self.track == track else { return }
-            if let id, let saved = self.cache[.netEase(id)] {
-                self.finishLookup(saved, key: .netEase(id))
+            if let id, let saved = self.cachedCues(for: .netEase(id)), let entry = self.cache[.netEase(id)] {
+                self.request = nil
+                self.applyLookup(saved, expires: entry.expires)
                 return
             }
             guard let id, id != "0", !id.isEmpty, id.utf8.count <= 20,
@@ -347,12 +356,23 @@ final class CompactLyrics: ObservableObject {
         publishLookup(result, key: key)
     }
 
+    private func cachedCues(for key: CacheKey) -> [LyricCue]? {
+        guard let entry = cache[key], entry.expires > Date() else { return nil }
+        return entry.cues
+    }
+
     private func publishLookup(_ result: [LyricCue], key: CacheKey) {
         if cache[key] == nil && cache.count >= 24 { cache.removeAll(keepingCapacity: true) }
-        cache[key] = result
+        // A provider can add timed lyrics later. Age misses out on subsequent playback events.
+        let expires = result.isEmpty ? Date().addingTimeInterval(600) : .distantFuture
+        cache[key] = CachedLookup(cues: result, expires: expires)
+        applyLookup(result, expires: expires)
+    }
+
+    private func applyLookup(_ result: [LyricCue], expires: Date) {
         if let track { lastAvailability = (track, !result.isEmpty) }
         updateHint()
-        nextLookup = result.isEmpty ? .distantFuture : .distantPast
+        nextLookup = result.isEmpty ? expires : .distantPast
         setCues(width > 0 ? split(result) : [])
     }
 
@@ -363,6 +383,14 @@ final class CompactLyrics: ObservableObject {
         case temporaryFailure
         case paused(until: Date)
         case unavailable
+
+        var recoveryDate: Date? {
+            switch self {
+            case .temporaryFailure: return Date().addingTimeInterval(2)
+            case .paused(let date): return max(date, Date().addingTimeInterval(1))
+            default: return nil
+            }
+        }
 
         func decode<Decoded>(_ transform: (Value) -> Decoded?) -> CatalogResult<Decoded> {
             switch self {
@@ -380,11 +408,14 @@ final class CompactLyrics: ObservableObject {
         var noMatch = Set<CatalogProvider>()
         var lineFallback: [LyricCue]?
         for pass in 0...1 {
-            var retry: [CatalogProvider] = []
+            var retries: [(provider: CatalogProvider, date: Date)] = []
             for provider in providers {
                 guard !Task.isCancelled, self.track == track else { return }
                 guard lookupVisible else { request = nil; return }
-                guard Date() >= catalogPausedUntil[provider, default: .distantPast] else { continue }
+                if let until = catalogPausedUntil[provider], until > Date() {
+                    retries.append((provider, until))
+                    continue
+                }
                 let result: CatalogResult<[LyricCue]>
                 switch provider {
                 case .lrclib: result = await Self.fetchLRCLIB(song)
@@ -410,25 +441,88 @@ final class CompactLyrics: ObservableObject {
                     } else {
                         noMatch.insert(provider)
                     }
-                case .paused(let date): catalogPausedUntil[provider] = date
-                case .temporaryFailure: retry.append(provider)
+                case .paused(let date):
+                    catalogPausedUntil[provider] = date
+                    if let when = result.recoveryDate { retries.append((provider, when)) }
+                case .temporaryFailure:
+                    if let when = result.recoveryDate { retries.append((provider, when)) }
                 case .unavailable: break
                 }
             }
-            guard pass == 0, !retry.isEmpty, lookupVisible else { break }
-            do { try await Task.sleep(for: .seconds(2)) }
+            let bounded = retries.filter { $0.date.timeIntervalSinceNow <= 60 }
+            guard pass == 0, lookupVisible, let retryAt = bounded.map(\.date).max() else { break }
+            do { try await Task.sleep(for: .seconds(max(0, retryAt.timeIntervalSinceNow))) }
             catch { return }
-            providers = retry
+            providers = bounded.map(\.provider)
         }
         if let lineFallback {
             finishLookup(lineFallback, key: key)
         } else if noMatch.count == 2 {
-            finishLookup([], key: key)
+            if let id = song.appleCatalogID, !song.album.isEmpty,
+               song.title.range(of: #"\p{Han}"#, options: .regularExpression) == nil {
+                guard lookupVisible else { request = nil; return }
+                guard Date() >= appleCatalogPausedUntil else {
+                    deferCatalogLookup(until: appleCatalogPausedUntil)
+                    return
+                }
+                var localized = await Self.fetchLocalizedAppleSong(song, id: id)
+                if case .paused(let until) = localized { appleCatalogPausedUntil = until }
+                if let retryAt = localized.recoveryDate, retryAt.timeIntervalSinceNow <= 60, lookupVisible {
+                    do { try await Task.sleep(for: .seconds(max(0, retryAt.timeIntervalSinceNow))) }
+                    catch { return }
+                    guard !Task.isCancelled, self.track == track else { return }
+                    guard lookupVisible else { request = nil; return }
+                    localized = await Self.fetchLocalizedAppleSong(song, id: id)
+                    if case .paused(let until) = localized { appleCatalogPausedUntil = until }
+                }
+                guard !Task.isCancelled, self.track == track else { return }
+                switch localized {
+                case .found(let translated?):
+                    await loadCatalog(translated, track: track, key: key)
+                case .found(nil):
+                    finishLookup([], key: key)
+                default:
+                    // A failed metadata request cannot establish that the recording has no lyrics.
+                    deferCatalogLookup(until: appleCatalogPausedUntil)
+                }
+            } else {
+                finishLookup([], key: key)
+            }
         } else {
-            // Retain no negative cache after failures or backoff. Re-entering the wing can try again.
-            request = nil
-            nextLookup = lookupVisible ? .distantFuture : .distantPast
+            deferCatalogLookup()
         }
+    }
+
+    private func deferCatalogLookup(until earliest: Date = .distantPast) {
+        // After the bounded retry, wait for a playback or presentation event and honor backoff.
+        request = nil
+        nextLookup = max(Date().addingTimeInterval(30), earliest)
+    }
+
+    private static func fetchAppleTrack(id: Int64, country: String) async -> CatalogResult<CatalogLyrics.AppleTrack?> {
+        var components = URLComponents(string: "https://itunes.apple.com/lookup")
+        components?.queryItems = [URLQueryItem(name: "id", value: String(id)),
+                                  URLQueryItem(name: "country", value: country)]
+        guard let url = components?.url else { return .unavailable }
+        return await catalogData(url).decode { data -> CatalogLyrics.AppleTrack?? in
+            guard let response = try? JSONDecoder().decode(CatalogLyrics.AppleLookup.self, from: data) else { return nil }
+            return .some(response.song(id: id))
+        }
+    }
+
+    private static func fetchLocalizedAppleSong(_ song: CatalogLyrics, id: Int64) async -> CatalogResult<CatalogLyrics?> {
+        let localized = await fetchAppleTrack(id: id, country: "cn")
+        guard case .found(let record) = localized else { return localized.decode { _ in nil } }
+        guard let record, let translated = song.localized(using: record), !Task.isCancelled else { return .found(nil) }
+
+        // A numeric Now Playing ID alone is insufficient: confirm it identifies the
+        // reported recording before using another storefront's title, artist and album.
+        let original = await fetchAppleTrack(id: id, country: "us")
+        guard case .found(let reference) = original else { return original.decode { _ in nil } }
+        guard let reference, song.confirmsAppleTrack(reference),
+              let first = reference.trackTimeMillis, let second = record.trackTimeMillis,
+              abs(Double(first) - Double(second)) <= 50 else { return .found(nil) }
+        return .found(translated)
     }
 
     private static func fetchLRCLIB(_ song: CatalogLyrics) async -> CatalogResult<[LyricCue]> {

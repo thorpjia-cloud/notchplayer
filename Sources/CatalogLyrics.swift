@@ -5,8 +5,10 @@ struct CatalogLyrics: Hashable {
     let artist: String
     let album: String
     let duration: TimeInterval
+    let appleCatalogID: Int64?
 
-    init?(track: ArtworkState.Track, duration: TimeInterval, metadata: [String: Any]) {
+    init?(track: ArtworkState.Track, duration: TimeInterval, metadata: [String: Any],
+          knownAppleCatalogID: Int64? = nil) {
         guard let reportedTitle = metadata["title"] as? String, !reportedTitle.isEmpty,
               Self.supports(track: track, metadata: metadata) else { return nil }
         title = track.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -15,6 +17,57 @@ struct CatalogLyrics: Hashable {
         guard !Self.normalized(title).isEmpty, !Self.normalized(artist).isEmpty,
               title.count <= 250, artist.count <= 250, (1...3600).contains(duration) else { return nil }
         self.duration = (duration * 10).rounded() / 10
+        if track.source == "com.apple.Music" {
+            let rawID = metadata["uniqueIdentifier"] as? String ?? (metadata["uniqueIdentifier"] as? NSNumber)?.stringValue
+            appleCatalogID = rawID.flatMap(Int64.init).flatMap { $0 > 0 ? $0 : nil } ?? knownAppleCatalogID
+        } else {
+            appleCatalogID = nil
+        }
+    }
+
+    struct AppleLookup: Decodable {
+        let results: [AppleTrack]
+
+        func song(id: Int64) -> AppleTrack? {
+            let matches = results.filter { $0.kind == "song" && $0.trackId == id }
+            return matches.count == 1 ? matches.first : nil
+        }
+    }
+
+    struct AppleTrack: Decodable {
+        let kind: String?
+        let trackId: Int64?
+        let trackName: String?
+        let artistName: String?
+        let collectionName: String?
+        let trackTimeMillis: Int?
+    }
+
+    func confirmsAppleTrack(_ track: AppleTrack) -> Bool {
+        guard let title = track.trackName, let artist = track.artistName, let album = track.collectionName,
+              let milliseconds = track.trackTimeMillis, !self.album.isEmpty,
+              abs(Double(milliseconds) / 1000 - duration) <= 0.15 else { return false }
+        return Self.normalized(title) == Self.normalized(self.title)
+            && Self.normalized(artist) == Self.normalized(self.artist)
+            && Self.normalized(album) == Self.normalized(self.album)
+    }
+
+    func localized(using track: AppleTrack) -> CatalogLyrics? {
+        guard let title = track.trackName, let artist = track.artistName, let album = track.collectionName,
+              let milliseconds = track.trackTimeMillis, abs(Double(milliseconds) / 1000 - duration) <= 0.15,
+              title.count <= 250, artist.count <= 250, album.count <= 250,
+              !Self.normalized(artist).isEmpty, !Self.normalized(album).isEmpty,
+              title.range(of: #"\p{Han}"#, options: .regularExpression) != nil,
+              Self.normalized(title) != Self.normalized(self.title) else { return nil }
+        return CatalogLyrics(title: title, artist: artist, album: album, duration: duration)
+    }
+
+    private init(title: String, artist: String, album: String, duration: TimeInterval) {
+        self.title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.artist = artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.album = album.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.duration = duration
+        appleCatalogID = nil
     }
 
     private static func supports(track: ArtworkState.Track, metadata: [String: Any], continuing: Bool = false) -> Bool {
