@@ -40,11 +40,16 @@ private final class LyricsFixture: URLProtocol {
         Self.lock.unlock()
 
         var status = 200
+        var headers = ["Content-Type": "application/json"]
         let body: Any
         switch (url.host, url.path) {
         case ("lrclib.net", "/api/v2/search"):
             if title == "Pending Song" { return }
             if title == "Locale Song (2026 Version)" && attempt == 1 { status = 503 }
+            if title == "Backoff Fixture" {
+                status = 429
+                headers["Retry-After"] = "120"
+            }
             body = []
         case ("lrclib.net", "/api/search"):
             if title == "Locale Song (2026 Version)" && attempt == 1 { status = 503 }
@@ -54,25 +59,61 @@ private final class LyricsFixture: URLProtocol {
                 : []
         case ("itunes.apple.com", "/lookup"):
             let chinese = value("country") == "cn"
-            body = ["results": [["kind": "song", "trackId": 1001,
-                                 "trackName": chinese ? "样本曲" : "Locale Song (2026 Version)",
-                                 "artistName": chinese ? "样本艺人" : "Fixture Artist",
-                                 "collectionName": chinese ? "样本专辑" : "Fixture Album",
-                                 "trackTimeMillis": 200000]]]
+            let id = Int(value("id"))!
+            let song: (title: String, artist: String, album: String, duration: Int)
+            switch id {
+            case 1001:
+                song = chinese ? ("样本曲", "样本艺人", "样本专辑", 200000)
+                    : ("Locale Song (2026 Version)", "Fixture Artist", "Fixture Album", 200000)
+            case 1002:
+                song = ("固定曲名", chinese ? "样本艺人Fixture Artist" : "Fixture Artist", "Fixture Album", 200000)
+            case 1003:
+                song = ("地区专辑样本", "Fixture Artist", chinese ? "样本专辑" : "Fixture Album", 200000)
+            case 1004:
+                song = ("同名样本", "Fixture Artist", "Fixture Album", 200000)
+            case 1005:
+                song = ("不同艺人样本", chinese ? "另一位艺人" : "Different Artist", "Fixture Album", 200000)
+            case 1006:
+                song = ("不同录音样本", chinese ? "样本艺人" : "Fixture Artist", "Fixture Album", chinese ? 201000 : 200000)
+            case 1007:
+                song = ("错误编号样本", chinese ? "样本艺人" : "Fixture Artist", "Fixture Album", 200000)
+            case 1008:
+                song = ("字段不足样本", chinese ? "样本艺人" : "Fixture Artist", "Fixture Album", 200000)
+            default:
+                preconditionFailure("Unexpected Apple track ID")
+            }
+            var record: [String: Any] = ["kind": "song", "trackId": id, "trackName": song.title,
+                                         "artistName": song.artist, "collectionName": song.album, "trackTimeMillis": song.duration]
+            if id == 1007 && chinese { record["trackId"] = 1099 }
+            if id == 1008 && chinese { record.removeValue(forKey: "artistName") }
+            body = ["results": [record]]
         case ("music.163.com", "/api/search/get/web"):
-            let songs: [[String: Any]] = value("s") == "样本曲"
-                ? [["id": 2001, "name": "样本曲", "artists": [["name": "样本艺人"]],
-                    "album": ["name": "样本专辑"], "duration": 200000]]
-                : []
+            let songs: [[String: Any]]
+            switch value("s") {
+            case "样本曲":
+                songs = [["id": 2001, "name": "样本曲", "artists": [["name": "样本艺人"]],
+                          "album": ["name": "样本专辑"], "duration": 200000]]
+            case "固定曲名 样本艺人Fixture Artist":
+                songs = [["id": 2003, "name": "固定曲名", "artists": [["name": "样本艺人Fixture Artist"]],
+                          "album": ["name": "Fixture Album"], "duration": 200000]]
+            case "地区专辑样本 Fixture Artist":
+                songs = [["id": 2004, "name": "地区专辑样本", "artists": [["name": "Fixture Artist"]],
+                          "album": ["name": "Fixture Album"], "duration": 200000]]
+            case "Backoff Fixture Fixture Artist":
+                songs = [["id": 2005, "name": "Backoff Fixture", "artists": [["name": "Fixture Artist"]],
+                          "album": ["name": "Fixture Album"], "duration": 200000]]
+            default:
+                songs = []
+            }
             body = ["code": 200, "result": ["songs": songs]]
         case ("music.163.com", "/api/song/lyric/v1"):
-            precondition(["2001", "2002"].contains(value("id")))
+            precondition(["2001", "2002", "2003", "2004", "2005"].contains(value("id")))
             body = ["code": 200, "lrc": ["lyric": Self.words]]
         default:
             preconditionFailure("Unexpected lyric request: \(url.host ?? "")\(url.path)")
         }
         let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil,
-                                       headerFields: ["Content-Type": "application/json"])!
+                                       headerFields: headers)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: try! JSONSerialization.data(withJSONObject: body))
         client?.urlProtocolDidFinishLoading(self)
@@ -164,6 +205,31 @@ struct LyricPipelineCheck {
         precondition(credited.verifiedCues(in: record(10, album: "Fixture Album (feat. Test Orchestra) [Live]")).isEmpty)
         precondition(credited.verifiedCues(in: record(11, album: "Fixture Album feat. Test Orchestra - Live")).isEmpty)
 
+        func appleRecord(_ fields: [String]) -> CatalogLyrics.AppleTrack {
+            .init(kind: "song", trackId: 1100, trackName: fields[0], artistName: fields[1],
+                  collectionName: fields[2], trackTimeMillis: 200000)
+        }
+        let american = ["Fixture Song", "Fixture Artist", "Fixture Album"]
+        let chinese = ["地区曲名", "地区艺人", "地区专辑"]
+        for changedFields in 0..<8 {
+            let alternate = american.indices.map { changedFields & (1 << $0) == 0 ? american[$0] : chinese[$0] }
+            for (from, to) in [(american, alternate), (alternate, american)] {
+                var info = metadata(from[0], id: "1100")
+                info["artist"] = from[1]
+                info["album"] = from[2]
+                let song = CatalogLyrics(track: ArtworkState.Track(info)!, duration: 200, metadata: info)!
+                precondition(song.confirmsAppleTrack(appleRecord(from)))
+                let localized = song.localized(using: appleRecord(to))
+                if changedFields == 0 {
+                    precondition(localized == nil)
+                } else if let localized {
+                    precondition([localized.title, localized.artist, localized.album] == to && localized.appleCatalogID == nil)
+                } else {
+                    preconditionFailure("Lost an alternate with changed fields \(changedFields)")
+                }
+            }
+        }
+
         position(5)
         _ = load(metadata("Locale Song (2026 Version)", id: "1001"))
         await waitFor("locale lookup and bounded retry") { lyrics.ready }
@@ -179,6 +245,27 @@ struct LyricPipelineCheck {
         precondition(!lyrics.line.text.isEmpty)
 
         position(5)
+        _ = load(metadata("固定曲名", id: "1002"))
+        await waitFor("localized artist with the same title") { lyrics.ready }
+        precondition(!lyrics.line.text.isEmpty && LyricsFixture.count("/api/song/lyric/v1|2003") == 1)
+
+        var chineseAlbum = metadata("地区专辑样本", id: "1003")
+        chineseAlbum["album"] = "样本专辑"
+        _ = load(chineseAlbum)
+        await waitFor("US album name with otherwise identical metadata") { lyrics.ready }
+        precondition(!lyrics.line.text.isEmpty && LyricsFixture.count("/api/song/lyric/v1|2004") == 1)
+
+        let rejected = [("同名样本", "1004"), ("不同艺人样本", "1005"), ("不同录音样本", "1006"),
+                        ("错误编号样本", "1007"), ("字段不足样本", "1008")]
+        for (title, id) in rejected {
+            _ = load(metadata(title, id: id))
+            await waitFor("declined alternate lookup \(id)") { !lyrics.canHint }
+            precondition(!lyrics.ready)
+            precondition(LyricsFixture.count("/lookup|cn" + id) == 1)
+            precondition(LyricsFixture.count("/lookup|us" + id) == (id == "1007" ? 0 : 1))
+            precondition(LyricsFixture.count("/api/search|" + title) == 1)
+        }
+
         _ = load(metadata("Native Fixture", bundle: "com.netease.163music", id: "2002"))
         await waitFor("native timeline") { lyrics.ready }
         precondition(!lyrics.line.text.isEmpty)
@@ -203,9 +290,14 @@ struct LyricPipelineCheck {
         lyrics.setPresentation(width: 180, visible: true)
         precondition(!lyrics.canHint && LyricsFixture.count("/api/v2/search|No Lyrics Fixture") == 1)
 
+        _ = load(metadata("Backoff Fixture"))
+        await waitFor("secondary provider while the first is rate limited") { lyrics.ready }
+        precondition(LyricsFixture.count("/api/v2/search|Backoff Fixture") == 1)
+        precondition(LyricsFixture.count("/api/search|Backoff Fixture") == 0 && !lyrics.line.text.isEmpty)
+
         lyrics.setPresentation(width: 0, visible: false)
         network.invalidateAndCancel()
-        print("PASS lyrics discovery, version checks, retry and miss cache, timeline, sparse metadata and song change")
+        print("PASS lyric lookup, 16 locale field cases, version checks, rate limit and cache, timeline and song change")
     }
 
     @MainActor

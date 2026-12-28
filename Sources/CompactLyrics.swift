@@ -475,8 +475,7 @@ final class CompactLyrics: ObservableObject {
         if let lineFallback {
             finishLookup(lineFallback, key: key)
         } else if noMatch.count == 2 {
-            if let id = song.appleCatalogID, !song.album.isEmpty,
-               song.title.range(of: #"\p{Han}"#, options: .regularExpression) == nil {
+            if let id = song.appleCatalogID, !song.album.isEmpty {
                 guard lookupVisible else { request = nil; return }
                 guard Date() >= appleCatalogPausedUntil else {
                     deferCatalogLookup(until: appleCatalogPausedUntil)
@@ -528,18 +527,18 @@ final class CompactLyrics: ObservableObject {
     }
 
     private func fetchLocalizedAppleSong(_ song: CatalogLyrics, id: Int64) async -> CatalogResult<CatalogLyrics?> {
-        let localized = await fetchAppleTrack(id: id, country: "cn")
-        guard case .found(let record) = localized else { return localized.decode { _ in nil } }
-        guard let record, let translated = song.localized(using: record), !Task.isCancelled else { return .found(nil) }
-
         // A numeric Now Playing ID alone is insufficient: confirm it identifies the
-        // reported recording before using another storefront's title, artist and album.
-        let original = await fetchAppleTrack(id: id, country: "us")
-        guard case .found(let reference) = original else { return original.decode { _ in nil } }
-        guard let reference, song.confirmsAppleTrack(reference),
-              let first = reference.trackTimeMillis, let second = record.trackTimeMillis,
+        // reported recording in either storefront before trying the other set of metadata.
+        let china = await fetchAppleTrack(id: id, country: "cn")
+        guard case .found(let chinese) = china else { return china.decode { _ in nil } }
+        guard let chinese, !Task.isCancelled else { return .found(nil) }
+        let unitedStates = await fetchAppleTrack(id: id, country: "us")
+        guard case .found(let american) = unitedStates else { return unitedStates.decode { _ in nil } }
+        guard let american, let first = chinese.trackTimeMillis, let second = american.trackTimeMillis,
               abs(Double(first) - Double(second)) <= 50 else { return .found(nil) }
-        return .found(translated)
+        if song.confirmsAppleTrack(american) { return .found(song.localized(using: chinese)) }
+        if song.confirmsAppleTrack(chinese) { return .found(song.localized(using: american)) }
+        return .found(nil)
     }
 
     private func fetchLRCLIB(_ song: CatalogLyrics) async -> CatalogResult<[LyricCue]> {

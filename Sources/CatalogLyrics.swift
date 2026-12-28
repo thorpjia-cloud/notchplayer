@@ -56,9 +56,11 @@ struct CatalogLyrics: Hashable {
         guard let title = track.trackName, let artist = track.artistName, let album = track.collectionName,
               let milliseconds = track.trackTimeMillis, abs(Double(milliseconds) / 1000 - duration) <= 0.15,
               title.count <= 250, artist.count <= 250, album.count <= 250,
-              !Self.normalized(artist).isEmpty, !Self.normalized(album).isEmpty,
-              title.range(of: #"\p{Han}"#, options: .regularExpression) != nil,
-              Self.normalized(title) != Self.normalized(self.title) else { return nil }
+              !Self.normalized(title).isEmpty, !Self.normalized(artist).isEmpty,
+              !Self.normalized(album).isEmpty else { return nil }
+        let fields = [(self.title, title), (self.artist, artist), (self.album, album)]
+        // A storefront can use the same song title but a localized artist or album name.
+        guard fields.contains(where: { Self.normalized($0.0) != Self.normalized($0.1) }) else { return nil }
         return CatalogLyrics(title: title, artist: artist, album: album, duration: duration)
     }
 
