@@ -46,17 +46,21 @@ private final class LyricsFixture: URLProtocol {
         case ("lrclib.net", "/api/v2/search"):
             if title == "Pending Song" { return }
             if title == "Locale Song (2026 Version)" && attempt == 1 { status = 503 }
-            if title == "Backoff Fixture" {
+            if ["Backoff Fixture", "Throttled Primary"].contains(title) {
                 status = 429
                 headers["Retry-After"] = "120"
             }
+            if title == "Partial Miss" { status = 503 }
             body = []
         case ("lrclib.net", "/api/search"):
             if title == "Locale Song (2026 Version)" && attempt == 1 { status = 503 }
-            body = title == "Success Song"
-                ? [["id": 204, "trackName": title, "artistName": "Fixture Artist", "albumName": "Fixture Album",
-                    "duration": 200.0, "syncedLyrics": "[00:04]Only the new song\n[00:12]More test text"]]
-                : []
+            let artist = value("artist_name")
+            if title == "Success Song" || (title == "Unavailable Secondary" && artist == "地区Fixture Artist") {
+                body = [["id": 204, "trackName": title, "artistName": artist, "albumName": "Fixture Album",
+                         "duration": 200.0, "syncedLyrics": "[00:04]Only the new song\n[00:12]More test text"]]
+            } else {
+                body = []
+            }
         case ("itunes.apple.com", "/lookup"):
             let chinese = value("country") == "cn"
             let id = Int(value("id"))!
@@ -79,6 +83,9 @@ private final class LyricsFixture: URLProtocol {
                 song = ("错误编号样本", chinese ? "样本艺人" : "Fixture Artist", "Fixture Album", 200000)
             case 1008:
                 song = ("字段不足样本", chinese ? "样本艺人" : "Fixture Artist", "Fixture Album", 200000)
+            case 1101, 1102, 1103:
+                let titles = ["Throttled Primary", "Unavailable Secondary", "Partial Miss"]
+                song = (titles[id - 1101], chinese ? "地区Fixture Artist" : "Fixture Artist", "Fixture Album", 200000)
             default:
                 preconditionFailure("Unexpected Apple track ID")
             }
@@ -88,6 +95,7 @@ private final class LyricsFixture: URLProtocol {
             if id == 1008 && chinese { record.removeValue(forKey: "artistName") }
             body = ["results": [record]]
         case ("music.163.com", "/api/search/get/web"):
+            if value("s").hasPrefix("Unavailable Secondary") { status = 503 }
             let songs: [[String: Any]]
             switch value("s") {
             case "样本曲":
@@ -102,12 +110,15 @@ private final class LyricsFixture: URLProtocol {
             case "Backoff Fixture Fixture Artist":
                 songs = [["id": 2005, "name": "Backoff Fixture", "artists": [["name": "Fixture Artist"]],
                           "album": ["name": "Fixture Album"], "duration": 200000]]
+            case "Throttled Primary 地区Fixture Artist":
+                songs = [["id": 2006, "name": "Throttled Primary", "artists": [["name": "地区Fixture Artist"]],
+                          "album": ["name": "Fixture Album"], "duration": 200000]]
             default:
                 songs = []
             }
             body = ["code": 200, "result": ["songs": songs]]
         case ("music.163.com", "/api/song/lyric/v1"):
-            precondition(["2001", "2002", "2003", "2004", "2005"].contains(value("id")))
+            precondition(["2001", "2002", "2003", "2004", "2005", "2006"].contains(value("id")))
             body = ["code": 200, "lrc": ["lyric": Self.words]]
         default:
             preconditionFailure("Unexpected lyric request: \(url.host ?? "")\(url.path)")
@@ -232,10 +243,10 @@ struct LyricPipelineCheck {
 
         position(5)
         _ = load(metadata("Locale Song (2026 Version)", id: "1001"))
-        await waitFor("locale lookup and bounded retry") { lyrics.ready }
+        await waitFor("locale lookup during a temporary primary failure") { lyrics.ready }
         precondition(LyricsFixture.count("/lookup|cn1001") == 1)
         precondition(LyricsFixture.count("/lookup|us1001") == 1)
-        precondition(LyricsFixture.count("/api/v2/search|Locale Song (2026 Version)") == 2)
+        precondition(LyricsFixture.count("/api/v2/search|Locale Song (2026 Version)") == 1)
         precondition(LyricsFixture.count("/api/search/get/web|样本曲 样本艺人") == 1)
         precondition(LyricsFixture.count("/api/search/get/web|样本曲") == 1)
         precondition(!lyrics.line.text.isEmpty)
@@ -294,6 +305,29 @@ struct LyricPipelineCheck {
         await waitFor("secondary provider while the first is rate limited") { lyrics.ready }
         precondition(LyricsFixture.count("/api/v2/search|Backoff Fixture") == 1)
         precondition(LyricsFixture.count("/api/search|Backoff Fixture") == 0 && !lyrics.line.text.isEmpty)
+
+        func beginIsolatedLookup(_ title: String, id: String) -> CompactLyrics {
+            let isolated = CompactLyrics(progress: progress, network: network)
+            isolated.setPresentation(width: 180, visible: true)
+            let info = metadata(title, id: id)
+            isolated.update(track: ArtworkState.Track(info)!, duration: 200, metadata: info)
+            return isolated
+        }
+        let primary = beginIsolatedLookup("Throttled Primary", id: "1101")
+        let secondary = beginIsolatedLookup("Unavailable Secondary", id: "1102")
+        let partial = beginIsolatedLookup("Partial Miss", id: "1103")
+        await waitFor("alternate lookup while a provider is unavailable") { primary.ready && secondary.ready }
+        precondition(!primary.line.text.isEmpty && !secondary.line.text.isEmpty)
+        precondition(LyricsFixture.count("/api/v2/search|Throttled Primary") == 1)
+        precondition(LyricsFixture.count("/api/search|Throttled Primary") == 0)
+        precondition(LyricsFixture.count("/api/search/get/web|Unavailable Secondary Fixture Artist") == 1)
+        precondition(LyricsFixture.count("/api/search/get/web|Unavailable Secondary 地区Fixture Artist") == 0)
+        await waitFor("an empty line response does not mask a temporary word lookup failure") {
+            LyricsFixture.count("/api/search|Partial Miss") == 2
+        }
+        precondition(LyricsFixture.count("/api/search/get/web|Partial Miss") == 2)
+        precondition(!partial.ready && partial.canHint, "A partial provider failure became a cached no-lyrics result")
+        for isolated in [primary, secondary, partial] { isolated.setPresentation(width: 0, visible: false) }
 
         lyrics.setPresentation(width: 0, visible: false)
         network.invalidateAndCancel()

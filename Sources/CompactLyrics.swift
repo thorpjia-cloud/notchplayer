@@ -393,7 +393,7 @@ final class CompactLyrics: ObservableObject {
         setCues(width > 0 ? split(result) : [])
     }
 
-    private enum CatalogProvider: Hashable { case lrclib, netEase }
+    private enum CatalogProvider: CaseIterable, Hashable { case lrclib, netEase }
 
     private enum CatalogResult<Value> {
         case found(Value)
@@ -419,93 +419,130 @@ final class CompactLyrics: ObservableObject {
         }
     }
 
+    private struct CatalogSearch {
+        var misses = Set<CatalogProvider>()
+        var retries: [CatalogProvider: Date] = [:]
+        var lines: [LyricCue]?
+    }
+
+    @MainActor
+    private func searchCatalog(_ song: CatalogLyrics, providers: [CatalogProvider], track: Track,
+                               key: CacheKey, keeping lines: [LyricCue]?) async -> CatalogSearch? {
+        var search = CatalogSearch(lines: lines)
+        for provider in providers {
+            guard !Task.isCancelled, self.track == track else { return nil }
+            guard lookupVisible else { request = nil; return nil }
+            if let until = catalogPausedUntil[provider], until > Date() {
+                search.retries[provider] = until
+                continue
+            }
+            let result: CatalogResult<[LyricCue]>
+            switch provider {
+            case .lrclib: result = await fetchLRCLIB(song)
+            case .netEase: result = await fetchNetEaseCatalog(song)
+            }
+            guard !Task.isCancelled, self.track == track else { return nil }
+            switch result {
+            case .found(let cues) where cues.isEmpty:
+                search.misses.insert(provider)
+            case .found(let cues):
+                if let lines = search.lines, provider == .netEase {
+                    finishLookup(LyricWordTiming.overlay(cues, on: lines), key: key)
+                    return nil
+                }
+                if provider == .lrclib, !cues.contains(where: { !$0.words.isEmpty }) {
+                    // Show known lines while checking the same recording for word timing.
+                    search.lines = cues
+                    publishLookup(cues, key: key)
+                } else {
+                    finishLookup(cues, key: key)
+                    return nil
+                }
+            case .paused(let until):
+                catalogPausedUntil[provider] = until
+                search.retries[provider] = result.recoveryDate
+            case .temporaryFailure:
+                search.retries[provider] = result.recoveryDate
+            case .unavailable:
+                break
+            }
+        }
+        return search
+    }
+
     @MainActor
     private func loadCatalog(_ song: CatalogLyrics, track: Track, key: CacheKey) async {
-        var providers: [CatalogProvider] = [.lrclib, .netEase]
-        var noMatch = Set<CatalogProvider>()
-        var lineFallback: [LyricCue]?
+        let allProviders = CatalogProvider.allCases
+        var providers = allProviders
+        var originalMisses = Set<CatalogProvider>()
+        var alternateMisses = Set<CatalogProvider>()
+        var alternateChecked = Set<CatalogProvider>()
+        var retryAlternate = Set<CatalogProvider>()
+        let appleID = song.album.isEmpty ? nil : song.appleCatalogID
+        var localized: CatalogResult<CatalogLyrics?>?
+        var appleRetryAt: Date?
+        var lines: [LyricCue]?
+
         for pass in 0...1 {
-            var retries: [(provider: CatalogProvider, date: Date)] = []
-            for provider in providers {
-                guard !Task.isCancelled, self.track == track else { return }
+            guard let original = await searchCatalog(song, providers: providers, track: track, key: key,
+                                                     keeping: lines) else { return }
+            originalMisses.formUnion(original.misses)
+            lines = original.lines
+
+            if lines == nil, let appleID, !originalMisses.isEmpty,
+               localized == nil || appleRetryAt.map({ $0 <= Date() }) == true {
                 guard lookupVisible else { request = nil; return }
-                if let until = catalogPausedUntil[provider], until > Date() {
-                    retries.append((provider, until))
-                    continue
-                }
-                let result: CatalogResult<[LyricCue]>
-                switch provider {
-                case .lrclib: result = await fetchLRCLIB(song)
-                case .netEase: result = await fetchNetEaseCatalog(song)
-                }
-                guard !Task.isCancelled, self.track == track else { return }
-                switch result {
-                case .found(let cues):
-                    if let lineFallback, provider == .netEase {
-                        let upgraded = LyricWordTiming.overlay(cues, on: lineFallback)
-                        finishLookup(upgraded, key: key)
-                        return
-                    }
-                    if !cues.isEmpty {
-                        if provider == .lrclib, !cues.contains(where: { !$0.words.isEmpty }) {
-                            // Make the known lines usable while checking the same recording for YRC.
-                            lineFallback = cues
-                            publishLookup(cues, key: key)
-                        } else {
-                            finishLookup(cues, key: key)
-                            return
-                        }
-                    } else {
-                        noMatch.insert(provider)
-                    }
-                case .paused(let date):
-                    catalogPausedUntil[provider] = date
-                    if let when = result.recoveryDate { retries.append((provider, when)) }
-                case .temporaryFailure:
-                    if let when = result.recoveryDate { retries.append((provider, when)) }
-                case .unavailable: break
+                if appleCatalogPausedUntil > Date() {
+                    appleRetryAt = appleCatalogPausedUntil
+                } else {
+                    let result = await fetchLocalizedAppleSong(song, id: appleID)
+                    guard !Task.isCancelled, self.track == track else { return }
+                    if case .paused(let until) = result { appleCatalogPausedUntil = until }
+                    localized = result
+                    appleRetryAt = result.recoveryDate
                 }
             }
-            let bounded = retries.filter { $0.date.timeIntervalSinceNow <= 60 }
-            guard pass == 0, lookupVisible, let retryAt = bounded.map(\.date).max() else { break }
+
+            var alternateRetries: [CatalogProvider: Date] = [:]
+            if case .found(let alternate?) = localized {
+                // A healthy source can use the verified alternate now. Never include a
+                // source whose original search failed or is still waiting to retry.
+                let eligible = allProviders.filter { provider in
+                    originalMisses.contains(provider)
+                        && (!alternateChecked.contains(provider) || retryAlternate.contains(provider))
+                }
+                guard let search = await searchCatalog(alternate, providers: eligible, track: track, key: key,
+                                                       keeping: lines) else { return }
+                alternateChecked.formUnion(eligible)
+                alternateMisses.formUnion(search.misses)
+                alternateRetries = search.retries
+                lines = search.lines
+            }
+
+            let deadline = Date().addingTimeInterval(60)
+            let originalRetries = original.retries.filter { $0.value <= deadline }
+            let localizedRetries = alternateRetries.filter { $0.value <= deadline }
+            var retryDates = Array(originalRetries.values) + Array(localizedRetries.values)
+            if let appleRetryAt, appleRetryAt <= deadline { retryDates.append(appleRetryAt) }
+            guard pass == 0, lookupVisible, let retryAt = retryDates.max() else { break }
             do { try await Task.sleep(for: .seconds(max(0, retryAt.timeIntervalSinceNow))) }
             catch { return }
-            providers = bounded.map(\.provider)
+            providers = allProviders.filter { originalRetries[$0] != nil }
+            retryAlternate = Set(localizedRetries.keys)
         }
-        if let lineFallback {
-            finishLookup(lineFallback, key: key)
-        } else if noMatch.count == 2 {
-            if let id = song.appleCatalogID, !song.album.isEmpty {
-                guard lookupVisible else { request = nil; return }
-                guard Date() >= appleCatalogPausedUntil else {
-                    deferCatalogLookup(until: appleCatalogPausedUntil)
-                    return
-                }
-                var localized = await fetchLocalizedAppleSong(song, id: id)
-                if case .paused(let until) = localized { appleCatalogPausedUntil = until }
-                if let retryAt = localized.recoveryDate, retryAt.timeIntervalSinceNow <= 60, lookupVisible {
-                    do { try await Task.sleep(for: .seconds(max(0, retryAt.timeIntervalSinceNow))) }
-                    catch { return }
-                    guard !Task.isCancelled, self.track == track else { return }
-                    guard lookupVisible else { request = nil; return }
-                    localized = await fetchLocalizedAppleSong(song, id: id)
-                    if case .paused(let until) = localized { appleCatalogPausedUntil = until }
-                }
-                guard !Task.isCancelled, self.track == track else { return }
-                switch localized {
-                case .found(let translated?):
-                    await loadCatalog(translated, track: track, key: key)
-                case .found(nil):
-                    finishLookup([], key: key)
-                default:
-                    // A failed metadata request cannot establish that the recording has no lyrics.
-                    deferCatalogLookup(until: appleCatalogPausedUntil)
-                }
-            } else {
-                finishLookup([], key: key)
-            }
-        } else {
+
+        guard !Task.isCancelled, self.track == track else { return }
+        if let lines {
+            finishLookup(lines, key: key)
+        } else if originalMisses.count != allProviders.count {
             deferCatalogLookup()
+        } else if appleID == nil {
+            finishLookup([], key: key)
+        } else if case .found(let alternate) = localized, alternate == nil || alternateMisses.count == allProviders.count {
+            finishLookup([], key: key)
+        } else {
+            // An incomplete metadata or provider lookup is not a confirmed absence.
+            deferCatalogLookup(until: appleCatalogPausedUntil)
         }
     }
 
@@ -542,18 +579,21 @@ final class CompactLyrics: ObservableObject {
     }
 
     private func fetchLRCLIB(_ song: CatalogLyrics) async -> CatalogResult<[LyricCue]> {
+        var wordLookupFailedTemporarily = false
         if let url = song.wordSearchURL {
             let result = await catalogData(url).decode { data in
                 try? JSONDecoder().decode([CatalogLyrics.Record].self, from: data)
             }
             guard !Task.isCancelled else { return .unavailable }
             if case .paused(let until) = result { return .paused(until: until) }
+            if case .temporaryFailure = result { wordLookupFailedTemporarily = true }
             if case .found(let records) = result, let id = song.bestWordID(in: records),
                let recordURL = URL(string: "https://lrclib.net/api/get/\(id)") {
                 let record = await catalogData(recordURL).decode { data in
                     try? JSONDecoder().decode(CatalogLyrics.Record.self, from: data)
                 }
                 if case .paused(let until) = record { return .paused(until: until) }
+                if case .temporaryFailure = record { wordLookupFailedTemporarily = true }
                 if case .found(let record) = record, record.id == id {
                     let cues = song.verifiedCues(in: record)
                     if !cues.isEmpty { return .found(cues) }
@@ -562,10 +602,14 @@ final class CompactLyrics: ObservableObject {
         }
         guard !Task.isCancelled else { return .unavailable }
         guard let url = song.searchURL else { return .unavailable }
-        return await catalogData(url).decode { data in
+        let lines: CatalogResult<[LyricCue]> = await catalogData(url).decode { data in
             guard let records = try? JSONDecoder().decode([CatalogLyrics.Record].self, from: data) else { return nil }
             return song.syncedCues(in: records)
         }
+        if case .found(let cues) = lines, cues.isEmpty && wordLookupFailedTemporarily {
+            return .temporaryFailure
+        }
+        return lines
     }
 
     private func fetchNetEaseIDs(_ song: CatalogLyrics, includeArtist: Bool) async -> CatalogResult<[Int]> {
