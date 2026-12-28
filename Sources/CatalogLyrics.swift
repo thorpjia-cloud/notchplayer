@@ -71,7 +71,9 @@ struct CatalogLyrics: Hashable {
     }
 
     private static func supports(track: ArtworkState.Track, metadata: [String: Any], continuing: Bool = false) -> Bool {
-        let source = metadata["parentApplicationBundleIdentifier"] as? String ?? metadata["bundleIdentifier"] as? String
+        let source = metadata["parentApplicationBundleIdentifier"] as? String
+            ?? metadata["bundleIdentifier"] as? String
+            ?? (continuing ? track.source : nil)
         guard source == track.source else { return false }
         let mediaType = metadata["mediaType"] as? String
         let isMusic = mediaType == "MRMediaRemoteMediaTypeMusic"
@@ -94,9 +96,10 @@ struct CatalogLyrics: Hashable {
     }
 
     static func canContinue(track: ArtworkState.Track, metadata: [String: Any]) -> Bool {
-        if (metadata["title"] as? String)?.isEmpty != false {
-            let reportedID = metadata["contentItemIdentifier"] as? String ?? metadata["uniqueIdentifier"] as? String
-            guard let reportedID, reportedID == track.id else { return false }
+        if (metadata["title"] as? String)?.isEmpty != false,
+           let reportedID = metadata["contentItemIdentifier"] as? String ?? metadata["uniqueIdentifier"] as? String,
+           !reportedID.isEmpty, reportedID != track.id {
+            return false
         }
         return supports(track: track, metadata: metadata, continuing: true)
     }
@@ -199,11 +202,10 @@ struct CatalogLyrics: Hashable {
 
     func verifiedCues(in record: Record) -> [LyricCue] {
         guard rank(for: record) != nil else { return [] }
-        let lineCues = record.syncedLyrics.map(LyricCue.parse) ?? []
+        let parsed = record.syncedLyrics.map(LyricCue.parse) ?? []
+        let lineCues = LyricCue.validatedTimeline(parsed, duration: duration)
         let timed = record.lyricsfile.map { LyricWordTiming.lyricsfile($0, duration: duration) } ?? []
-        let cues = LyricWordTiming.overlay(timed, on: lineCues)
-        guard cues.last.map({ $0.time <= duration + 2 }) == true else { return [] }
-        return cues
+        return LyricWordTiming.overlay(timed, on: lineCues)
     }
 
     func syncedCues(in records: [Record]) -> [LyricCue] {
@@ -229,9 +231,7 @@ struct CatalogLyrics: Hashable {
             cue.text.range(of: #"(?i)^(作词|作曲|编曲|混音|录音|母带|制作(?:人)?|词|曲|演唱|歌手|翻译|译者|字幕|歌词制作|produced by|written by|lyrics by|composer|songwriter|producer|arranger|lyricist|mixed by|engineered by|translation|transcribed by|synced by|artist|title)\s*[:：]"#,
                            options: .regularExpression) == nil
         }
-        guard let last = filtered.last, last.time <= duration + 2,
-              filtered.lazy.filter({ !$0.text.isEmpty }).prefix(2).count == 2 else { return [] }
-        return filtered
+        return LyricCue.validatedTimeline(filtered, duration: duration, minimumLines: 2)
     }
 
     private func matchRank(title: String, artist: String, album: String, duration: TimeInterval) -> Int? {

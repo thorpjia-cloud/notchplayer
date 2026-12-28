@@ -96,7 +96,7 @@ enum LyricWordTiming {
             }
         }
         finishLine()
-        return checkedSequence(result, duration: duration)
+        return LyricCue.validatedTimeline(result, duration: duration, minimumLines: 2)
     }
 
     private static let yrcLine = try! NSRegularExpression(pattern: #"^\[(\d+),(\d+)\]"#)
@@ -123,7 +123,7 @@ enum LyricWordTiming {
             guard !text.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
             return cue(time: start / 1000, text: text, words: words, end: (start + span) / 1000)
         }
-        return checkedSequence(result, duration: duration)
+        return LyricCue.validatedTimeline(result, duration: duration, minimumLines: 2)
     }
 
     static func overlay(_ timed: [LyricCue], on plain: [LyricCue]) -> [LyricCue] {
@@ -169,13 +169,6 @@ enum LyricWordTiming {
             && (end == nil || validEnd != nil)
         return LyricCue(time: time, text: text.trimmingCharacters(in: .whitespaces),
                         words: fitsLine ? words : [], end: fitsLine ? validEnd : nil)
-    }
-
-    private static func checkedSequence(_ cues: [LyricCue], duration: TimeInterval) -> [LyricCue] {
-        guard cues.filter({ !$0.text.isEmpty }).count >= 2,
-              zip(cues, cues.dropFirst()).allSatisfy({ $0.time < $1.time }),
-              duration <= 0 || (cues.last?.time ?? 0) <= duration + 2 else { return [] }
-        return cues
     }
 
     private static func scalar(_ value: String) -> String? {

@@ -19,6 +19,19 @@ struct LyricCue: Equatable {
         self.end = end
     }
 
+    static func validatedTimeline(_ cues: [LyricCue], duration: TimeInterval, minimumLines: Int = 1) -> [LyricCue] {
+        guard zip(cues, cues.dropFirst()).allSatisfy({ $0.time < $1.time }) else { return [] }
+        let playable = duration > 0 ? cues.prefix { $0.time <= duration + 2 } : cues[...]
+        let required = playable.count == cues.count ? minimumLines : max(minimumLines, 2)
+        guard playable.lazy.filter({ !$0.text.isEmpty }).prefix(required).count == required else { return [] }
+        // Some LRC catalogs put unsynced credits at 99:00.xxx. A single isolated
+        // timestamp far beyond the recording can also be discarded; a real overrun cannot.
+        let overflow = cues.dropFirst(playable.count).filter { !(5940..<5941).contains($0.time) }
+        guard overflow.isEmpty ||
+            (overflow.count == 1 && overflow[0].time - duration >= max(60, duration * 0.25)) else { return [] }
+        return Array(playable)
+    }
+
     private static let stamp = try! NSRegularExpression(pattern: #"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]"#)
     private static let offset = try! NSRegularExpression(pattern: #"(?im)^\s*\[offset:\s*([+-]?\d+)\s*\]"#)
 
@@ -162,7 +175,7 @@ final class CompactLyrics: ObservableObject {
                         newRequest request: URLRequest) async -> URLRequest? { nil }
     }
 
-    private static let network: URLSession = {
+    private static let defaultNetwork: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpShouldSetCookies = false
         configuration.timeoutIntervalForRequest = 6
@@ -188,6 +201,7 @@ final class CompactLyrics: ObservableObject {
     }
 
     private let progress: PlaybackProgress
+    private let network: URLSession
     private var track: Track?
     private var presentationTrack: ArtworkState.AlbumTrack?
     private var catalogIdentity: ArtworkState.Track?
@@ -208,7 +222,10 @@ final class CompactLyrics: ObservableObject {
     private var cache: [CacheKey: CachedLookup] = [:]
     private var cues: [TimedPhrase] = []
 
-    init(progress: PlaybackProgress) { self.progress = progress }
+    init(progress: PlaybackProgress, network: URLSession? = nil) {
+        self.progress = progress
+        self.network = network ?? Self.defaultNetwork
+    }
 
     func setTrackHidden(_ hidden: Bool) {
         guard hiddenForTrack != hidden else { return }
@@ -335,7 +352,7 @@ final class CompactLyrics: ObservableObject {
                 self.finishLookup(nil, key: nil)
                 return
             }
-            let response = await Self.fetchNetEaseID(id, duration: song.duration)
+            let response = await self.fetchNetEaseID(id, duration: song.duration)
             guard !Task.isCancelled, self.track == track else { return }
             if case .found(let cues) = response {
                 self.finishLookup(cues, key: .netEase(id))
@@ -418,8 +435,8 @@ final class CompactLyrics: ObservableObject {
                 }
                 let result: CatalogResult<[LyricCue]>
                 switch provider {
-                case .lrclib: result = await Self.fetchLRCLIB(song)
-                case .netEase: result = await Self.fetchNetEaseCatalog(song)
+                case .lrclib: result = await fetchLRCLIB(song)
+                case .netEase: result = await fetchNetEaseCatalog(song)
                 }
                 guard !Task.isCancelled, self.track == track else { return }
                 switch result {
@@ -465,14 +482,14 @@ final class CompactLyrics: ObservableObject {
                     deferCatalogLookup(until: appleCatalogPausedUntil)
                     return
                 }
-                var localized = await Self.fetchLocalizedAppleSong(song, id: id)
+                var localized = await fetchLocalizedAppleSong(song, id: id)
                 if case .paused(let until) = localized { appleCatalogPausedUntil = until }
                 if let retryAt = localized.recoveryDate, retryAt.timeIntervalSinceNow <= 60, lookupVisible {
                     do { try await Task.sleep(for: .seconds(max(0, retryAt.timeIntervalSinceNow))) }
                     catch { return }
                     guard !Task.isCancelled, self.track == track else { return }
                     guard lookupVisible else { request = nil; return }
-                    localized = await Self.fetchLocalizedAppleSong(song, id: id)
+                    localized = await fetchLocalizedAppleSong(song, id: id)
                     if case .paused(let until) = localized { appleCatalogPausedUntil = until }
                 }
                 guard !Task.isCancelled, self.track == track else { return }
@@ -499,7 +516,7 @@ final class CompactLyrics: ObservableObject {
         nextLookup = max(Date().addingTimeInterval(30), earliest)
     }
 
-    private static func fetchAppleTrack(id: Int64, country: String) async -> CatalogResult<CatalogLyrics.AppleTrack?> {
+    private func fetchAppleTrack(id: Int64, country: String) async -> CatalogResult<CatalogLyrics.AppleTrack?> {
         var components = URLComponents(string: "https://itunes.apple.com/lookup")
         components?.queryItems = [URLQueryItem(name: "id", value: String(id)),
                                   URLQueryItem(name: "country", value: country)]
@@ -510,7 +527,7 @@ final class CompactLyrics: ObservableObject {
         }
     }
 
-    private static func fetchLocalizedAppleSong(_ song: CatalogLyrics, id: Int64) async -> CatalogResult<CatalogLyrics?> {
+    private func fetchLocalizedAppleSong(_ song: CatalogLyrics, id: Int64) async -> CatalogResult<CatalogLyrics?> {
         let localized = await fetchAppleTrack(id: id, country: "cn")
         guard case .found(let record) = localized else { return localized.decode { _ in nil } }
         guard let record, let translated = song.localized(using: record), !Task.isCancelled else { return .found(nil) }
@@ -525,7 +542,7 @@ final class CompactLyrics: ObservableObject {
         return .found(translated)
     }
 
-    private static func fetchLRCLIB(_ song: CatalogLyrics) async -> CatalogResult<[LyricCue]> {
+    private func fetchLRCLIB(_ song: CatalogLyrics) async -> CatalogResult<[LyricCue]> {
         if let url = song.wordSearchURL {
             let result = await catalogData(url).decode { data in
                 try? JSONDecoder().decode([CatalogLyrics.Record].self, from: data)
@@ -552,7 +569,7 @@ final class CompactLyrics: ObservableObject {
         }
     }
 
-    private static func fetchNetEaseIDs(_ song: CatalogLyrics, includeArtist: Bool) async -> CatalogResult<[Int]> {
+    private func fetchNetEaseIDs(_ song: CatalogLyrics, includeArtist: Bool) async -> CatalogResult<[Int]> {
         guard let url = song.netEaseSearchURL(includeArtist: includeArtist) else { return .unavailable }
         return await catalogData(url).decode { data in
             guard let response = try? JSONDecoder().decode(CatalogLyrics.NetEaseSearch.self, from: data),
@@ -561,7 +578,7 @@ final class CompactLyrics: ObservableObject {
         }
     }
 
-    private static func fetchNetEaseCatalog(_ song: CatalogLyrics) async -> CatalogResult<[LyricCue]> {
+    private func fetchNetEaseCatalog(_ song: CatalogLyrics) async -> CatalogResult<[LyricCue]> {
         var search = await fetchNetEaseIDs(song, includeArtist: true)
         // A combined query can omit the exact track from the result window. Broaden
         // discovery only when there were no matches and the edition can be checked.
@@ -585,7 +602,7 @@ final class CompactLyrics: ObservableObject {
         return .found(best)
     }
 
-    private static func catalogData(_ url: URL) async -> CatalogResult<Data> {
+    private func catalogData(_ url: URL) async -> CatalogResult<Data> {
         var request = URLRequest(url: url)
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
         request.setValue("notchplayer/\(version) (https://github.com/thorpjia-cloud/notchplayer)", forHTTPHeaderField: "User-Agent")
@@ -630,13 +647,14 @@ final class CompactLyrics: ObservableObject {
 
         func cues(duration: TimeInterval) -> [LyricCue] {
             guard nolyric != true else { return [] }
-            let plain = lrc?.lyric.map(LyricCue.parse) ?? []
+            let parsed = lrc?.lyric.map(LyricCue.parse) ?? []
+            let plain = LyricCue.validatedTimeline(parsed, duration: duration)
             let timed = yrc?.lyric.map { LyricWordTiming.yrc($0, duration: duration) } ?? []
             return LyricWordTiming.overlay(timed, on: plain)
         }
     }
 
-    private static func fetchNetEaseID(_ id: String, duration: TimeInterval) async -> CatalogResult<[LyricCue]> {
+    private func fetchNetEaseID(_ id: String, duration: TimeInterval) async -> CatalogResult<[LyricCue]> {
         func decode(_ data: Data) -> [LyricCue]? {
             guard let result = try? JSONDecoder().decode(NetEaseLyricResponse.self, from: data),
                   result.code == 200 else { return nil }
