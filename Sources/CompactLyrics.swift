@@ -458,14 +458,25 @@ final class CompactLyrics: ObservableObject {
         }
     }
 
-    private static func fetchNetEaseCatalog(_ song: CatalogLyrics) async -> CatalogResult<[LyricCue]> {
-        guard let url = song.netEaseSearchURL else { return .unavailable }
-        let search = await catalogData(url).decode { data -> [Int]? in
+    private static func fetchNetEaseIDs(_ song: CatalogLyrics, includeArtist: Bool) async -> CatalogResult<[Int]> {
+        guard let url = song.netEaseSearchURL(includeArtist: includeArtist) else { return .unavailable }
+        return await catalogData(url).decode { data in
             guard let response = try? JSONDecoder().decode(CatalogLyrics.NetEaseSearch.self, from: data),
                   response.code == 200 else { return nil }
             return song.bestNetEaseIDs(in: response.result?.songs ?? [])
         }
+    }
+
+    private static func fetchNetEaseCatalog(_ song: CatalogLyrics) async -> CatalogResult<[LyricCue]> {
+        var search = await fetchNetEaseIDs(song, includeArtist: true)
+        // A combined query can omit the exact track from the result window. Broaden
+        // discovery only when there were no matches and the edition can be checked.
+        if case .found(let ids) = search, ids.isEmpty, !song.album.isEmpty, !Task.isCancelled {
+            search = await fetchNetEaseIDs(song, includeArtist: false)
+        }
         guard case .found(let ids) = search else { return search.decode { _ in nil } }
+        // Keep the request budget and never use the fallback to resolve ambiguity.
+        guard ids.count <= 2 else { return .found([]) }
 
         var best: [LyricCue] = []
         for id in ids {

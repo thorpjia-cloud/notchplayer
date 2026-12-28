@@ -65,9 +65,10 @@ struct CatalogLyrics: Hashable {
         return url.url
     }
 
-    var netEaseSearchURL: URL? {
+    func netEaseSearchURL(includeArtist: Bool) -> URL? {
         var url = URLComponents(string: "https://music.163.com/api/search/get/web")
-        let query = [Self.credits(in: Self.remasterLabel(in: title)?.name ?? title).name, Self.credits(in: artist).name].joined(separator: " ")
+        let searchTitle = Self.credits(in: Self.remasterLabel(in: title)?.name ?? title).name
+        let query = includeArtist ? searchTitle + " " + Self.credits(in: artist).name : searchTitle
         url?.queryItems = [URLQueryItem(name: "s", value: query),
                           URLQueryItem(name: "type", value: "1"),
                           URLQueryItem(name: "limit", value: "15")]
@@ -103,8 +104,7 @@ struct CatalogLyrics: Hashable {
                 ids.append(song.id)
             }
         }
-        // More than two equally plausible IDs cannot be checked within the request budget.
-        return ids.count <= 2 ? ids : []
+        return ids
     }
 
     struct Record: Decodable {
