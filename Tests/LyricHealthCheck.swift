@@ -11,6 +11,7 @@ private final class FixtureClock {
         defer { try? FileManager.default.removeItem(at: directory) }
         try stateAndJournal(directory.appendingPathComponent("state"))
         try await recoveryWithoutMediaEvents(directory.appendingPathComponent("pipeline"))
+        try await retryNetEaseWithWiderSearch(directory.appendingPathComponent("wider-search"))
         try await catalogExclusionsAndRateLimit(directory.appendingPathComponent("catalog"))
         print("PASS timed lyric monitoring, held-off recovery, misclassification guards, restart, rotation and trial expiry")
     }
@@ -60,6 +61,10 @@ private final class FixtureClock {
         let staleEvents = beforeNewTimeline.filter { $0["reason"] as? String == "staleTrack" }
         precondition(staleEvents.map { $0["event"] as? String } == ["anomaly", "recoveryAttempt"])
         _ = step(74, track: next, lookup: .loaded, ready: true, reference: true)
+        journal.flush()
+        let duringGap = try records(directory.appendingPathComponent("lyrics-monitor.jsonl"))
+        precondition(!duringGap.contains { $0["reason"] as? String == "staleTrack" && $0["event"] as? String == "recovered" },
+                     "An empty interval must not count as recovery")
         _ = step(75, track: next, lookup: .loaded, ready: true, text: true, expected: true, reference: true)
         _ = step(76, track: next, lookup: .loaded, ready: true, text: true, expected: true, reference: true)
         _ = step(77, track: next, lookup: .loaded, ready: true, text: true, expected: true, reference: true, matches: false)
@@ -81,12 +86,17 @@ private final class FixtureClock {
         _ = step(184, track: unknown, lookup: .unverifiedEmpty)
         precondition(step(215, track: unknown, lookup: .unverifiedEmpty).recovery == nil)
         precondition(step(250, track: unknown, lookup: .unverifiedEmpty).recovery == nil)
+        let gap = UUID()
+        precondition(step(251, track: gap, ready: true, text: true, stale: true).recovery == .discardStale)
+        _ = step(296, track: gap, lookup: .loaded, ready: true, reference: true)
         journal.flush()
 
         let events = try records(directory.appendingPathComponent("lyrics-monitor.jsonl"))
         precondition(events.contains { $0["reason"] as? String == "lostTimeline" && $0["event"] as? String == "recovered" })
         precondition(events.contains { $0["reason"] as? String == "stalledLine" && $0["event"] as? String == "unresolved" })
         precondition(events.contains { $0["reason"] as? String == "filteredCandidates" && $0["event"] as? String == "interrupted" })
+        precondition(events.filter { $0["trackID"] as? String == gap.uuidString }.map { $0["event"] as? String }
+                     == ["anomaly", "recoveryAttempt", "timelineReadyInGap"])
         precondition(!events.contains { ($0["trackID"] as? String) == instrumental.uuidString || ($0["trackID"] as? String) == hidden.uuidString })
         let statusURL = directory.appendingPathComponent("lyrics-monitor-status.json")
         let firstStatus = try object(statusURL)
@@ -196,6 +206,51 @@ private final class FixtureClock {
         }
     }
 
+    @MainActor private static func retryNetEaseWithWiderSearch(_ directory: URL) async throws {
+        let metadata: [String: Any] = ["title": "Synthetic Playback", "artist": "Fixture Artist", "album": "Fixture Album",
+                                        "bundleIdentifier": "com.apple.Music", "mediaType": "MRMediaRemoteMediaTypeMusic"]
+        let track = ArtworkState.Track(metadata)
+        for mode in [HealthFixture.Mode.netEaseWiderSearch, .netEaseWrongEdition] {
+            let instant = Date()
+            let trial = DateInterval(start: instant.addingTimeInterval(-60), duration: 240)
+            let destination = directory.appendingPathComponent(mode.rawValue)
+            let clock = FixtureClock(instant)
+            let journal = LyricHealthJournal(directory: destination, version: "fixture", trial: trial, now: { clock.now })
+            let health = LyricHealthMonitor(trial: trial, journal: journal)
+            let progress = PlaybackProgress()
+            progress.update(elapsed: 0, timestamp: instant, rate: 1, duration: 100, playing: true, available: true)
+            let transport = HealthFixture(mode: mode)
+            let lyrics = CompactLyrics(progress: progress, now: { clock.now }, health: health, requestData: transport.request)
+            lyrics.setPresentation(width: 180, visible: true)
+            lyrics.update(track: track, duration: 100, metadata: metadata)
+            await waitFor("initial NetEase queries complete") { transport.netEaseQueries.count == 2 && !lyrics.canHint }
+            precondition(!lyrics.ready)
+            journal.flush()
+            clock.now = instant.addingTimeInterval(31)
+            lyrics.setPresentation(width: 180, visible: true)
+            await waitFor("recovery expands the candidate window") { transport.netEaseLimits.contains(30) }
+            await waitFor("the wider result was processed") { mode == .netEaseWiderSearch ? lyrics.ready : !lyrics.canHint }
+            if mode == .netEaseWiderSearch { precondition(lyrics.ready && lyrics.line.text == "Synthetic third") }
+            else { precondition(!lyrics.ready && transport.netEaseLyricsRequests == 0) }
+            journal.flush()
+            clock.now = instant.addingTimeInterval(78)
+            lyrics.setPresentation(width: 180, visible: true)
+            journal.flush()
+            let events = try records(destination.appendingPathComponent("lyrics-monitor.jsonl"))
+            precondition(events.map { $0["event"] as? String } == ["anomaly", "recoveryAttempt", mode == .netEaseWiderSearch ? "recovered" : "unresolved"])
+            precondition(transport.netEaseLimits == [15, 15, 15, 30], "Retry must bypass the negative cache and widen only the fallback query")
+            precondition(transport.netEaseLimits.filter { $0 == 30 }.count == 1)
+            lyrics.setPresentation(width: 180, visible: false)
+            journal.flush()
+        }
+    }
+
+    @MainActor private static func waitFor(_ reason: String, _ condition: () -> Bool) async {
+        let deadline = Date().addingTimeInterval(3)
+        while !condition() && Date() < deadline { try? await Task.sleep(for: .milliseconds(10)) }
+        precondition(condition(), reason)
+    }
+
     private static func records(_ url: URL) throws -> [[String: Any]] {
         try String(contentsOf: url, encoding: .utf8).split(separator: "\n").map {
             try JSONSerialization.jsonObject(with: Data($0.utf8)) as! [String: Any]
@@ -208,10 +263,13 @@ private final class FixtureClock {
 }
 
 @MainActor private final class HealthFixture {
-    enum Mode: String { case recover, instrumental, empty, rateLimited }
+    enum Mode: String { case recover, instrumental, empty, rateLimited, netEaseWiderSearch, netEaseWrongEdition }
     let mode: Mode
     private(set) var lineRequests = 0
     private(set) var wordRequests = 0
+    private(set) var netEaseQueries: [String] = []
+    private(set) var netEaseLyricsRequests = 0
+    private(set) var netEaseLimits: [Int] = []
 
     init(mode: Mode = .recover) { self.mode = mode }
 
@@ -223,7 +281,7 @@ private final class FixtureClock {
         switch (url.host, url.path) {
         case ("lrclib.net", "/api/search"):
             lineRequests += 1
-            if mode == .empty {
+            if mode == .empty || mode == .netEaseWiderSearch || mode == .netEaseWrongEdition {
                 body = []
             } else {
                 body = [["id": 11, "trackName": "Synthetic Playback",
@@ -238,7 +296,32 @@ private final class FixtureClock {
                 headers = ["Retry-After": "120"]
             }
             body = []
-        case ("music.163.com", "/api/search/get/web"): body = ["code": 200, "result": ["songs": []]]
+        case ("music.163.com", "/api/search/get/web"):
+            let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let query = items.first { $0.name == "s" }?.value ?? ""
+            let limit = (items.first { $0.name == "limit" }?.value).flatMap(Int.init) ?? 0
+            netEaseQueries.append(query)
+            netEaseLimits.append(limit)
+            if mode == .netEaseWiderSearch || mode == .netEaseWrongEdition {
+                let exact = mode == .netEaseWiderSearch && query == "Synthetic Playback" && limit == 30
+                var songs: [[String: Any]] = [
+                    ["id": 13, "name": "Synthetic Playback", "artists": [["name": "Fixture Artist"]],
+                     "album": ["name": "Fixture Album (Live)"], "duration": 100_000],
+                    ["id": 14, "name": "Synthetic Playback", "artists": [["name": "Different Artist"]],
+                     "album": ["name": "Fixture Album"], "duration": 100_000]
+                ]
+                if exact {
+                    songs.append(["id": 12, "name": "Synthetic Playback", "artists": [["name": "Fixture Artist"]],
+                                  "album": ["name": "Fixture Album"], "duration": 100_000])
+                }
+                body = ["code": 200, "result": ["songs": songs]]
+            } else {
+                body = ["code": 200, "result": ["songs": []]]
+            }
+        case ("music.163.com", "/api/song/lyric/v1"):
+            precondition(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "id" }?.value == "12")
+            netEaseLyricsRequests += 1
+            body = ["code": 200, "lrc": ["lyric": "[00:04]Synthetic first\n[00:12]Synthetic second\n[00:25]Synthetic third\n[00:49]Synthetic fourth"]]
         default: preconditionFailure("Unexpected diagnostic URL")
         }
         let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers)!

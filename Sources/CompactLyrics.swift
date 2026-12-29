@@ -378,7 +378,7 @@ final class CompactLyrics: ObservableObject {
         if canHint != available { canHint = available }
     }
 
-    private func load() {
+    private func load(widenNetEaseSearch: Bool = false) {
         guard width > 0, let track else { setCues([]); return }
         guard request == nil, now() >= nextLookup else { return }
         let revision = lookupRevision
@@ -390,7 +390,7 @@ final class CompactLyrics: ObservableObject {
                 return
             }
             request = Task { @MainActor [weak self] in
-                await self?.loadCatalog(song, track: track, key: key, revision: revision)
+                await self?.loadCatalog(song, track: track, key: key, revision: revision, widenNetEaseSearch: widenNetEaseSearch)
             }
             return
         }
@@ -532,7 +532,12 @@ final class CompactLyrics: ObservableObject {
     private final class LookupEvidence {
         var filteredProvider: LyricHealthMonitor.Provider?
         var explicitlyUntimed = false
+        let widenNetEaseSearch: Bool
         var suspiciousMiss: Bool { filteredProvider != nil && !explicitlyUntimed }
+
+        init(widenNetEaseSearch: Bool = false) {
+            self.widenNetEaseSearch = widenNetEaseSearch
+        }
     }
 
     @MainActor
@@ -588,8 +593,8 @@ final class CompactLyrics: ObservableObject {
     }
 
     @MainActor
-    private func loadCatalog(_ song: CatalogLyrics, track: Track, key: CacheKey, revision: UUID) async {
-        let evidence = health?.active(at: now()) == true ? LookupEvidence() : nil
+    private func loadCatalog(_ song: CatalogLyrics, track: Track, key: CacheKey, revision: UUID, widenNetEaseSearch: Bool) async {
+        let evidence = health?.active(at: now()) == true ? LookupEvidence(widenNetEaseSearch: widenNetEaseSearch) : nil
         let allProviders = CatalogProvider.allCases
         var providers = allProviders
         var originalMisses = Set<CatalogProvider>()
@@ -749,8 +754,9 @@ final class CompactLyrics: ObservableObject {
         return lines
     }
 
-    private func fetchNetEaseIDs(_ song: CatalogLyrics, includeArtist: Bool, evidence: LookupEvidence?) async -> CatalogResult<[Int]> {
-        guard let url = song.netEaseSearchURL(includeArtist: includeArtist) else { return .unavailable }
+    private func fetchNetEaseIDs(_ song: CatalogLyrics, includeArtist: Bool, limit: Int = 15,
+                                 evidence: LookupEvidence?) async -> CatalogResult<[Int]> {
+        guard let url = song.netEaseSearchURL(includeArtist: includeArtist, limit: limit) else { return .unavailable }
         return await catalogData(url).decode { data in
             guard let response = try? JSONDecoder().decode(CatalogLyrics.NetEaseSearch.self, from: data),
                   response.code == 200 else { return nil }
@@ -766,7 +772,10 @@ final class CompactLyrics: ObservableObject {
         // A combined query can omit the exact track from the result window. Broaden
         // discovery only when there were no matches and the edition can be checked.
         if case .found(let ids) = search, ids.isEmpty, !song.album.isEmpty, !Task.isCancelled {
-            search = await fetchNetEaseIDs(song, includeArtist: false, evidence: evidence)
+            // A monitored retry after rejection can inspect more candidates using
+            // the same search fields. Every returned candidate goes through the same matcher.
+            let limit = evidence?.widenNetEaseSearch == true ? 30 : 15
+            search = await fetchNetEaseIDs(song, includeArtist: false, limit: limit, evidence: evidence)
         }
         guard case .found(let ids) = search else { return search.decode { _ in nil } }
         // Keep the request budget and never use the fallback to resolve ambiguity.
@@ -960,10 +969,11 @@ final class CompactLyrics: ObservableObject {
             case .retryLookup:
                 request?.cancel()
                 request = nil
-                if filteredMiss, let key = track?.cacheKey { cache[key] = nil }
+                let rejectedCandidates = filteredMiss
+                if rejectedCandidates, let key = track?.cacheKey { cache[key] = nil }
                 filteredMiss = false
                 nextLookup = .distantPast
-                load()
+                load(widenNetEaseSearch: rejectedCandidates)
                 healthRetry = request != nil
             }
         }

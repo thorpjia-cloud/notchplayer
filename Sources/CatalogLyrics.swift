@@ -123,13 +123,13 @@ struct CatalogLyrics: Hashable {
         return url.url
     }
 
-    func netEaseSearchURL(includeArtist: Bool) -> URL? {
+    func netEaseSearchURL(includeArtist: Bool, limit: Int = 15) -> URL? {
         var url = URLComponents(string: "https://music.163.com/api/search/get/web")
         let searchTitle = Self.credits(in: Self.remasterLabel(in: title)?.name ?? title).name
         let query = includeArtist ? searchTitle + " " + Self.credits(in: artist).name : searchTitle
         url?.queryItems = [URLQueryItem(name: "s", value: query),
                           URLQueryItem(name: "type", value: "1"),
-                          URLQueryItem(name: "limit", value: "15")]
+                          URLQueryItem(name: "limit", value: String(limit))]
         return url?.url
     }
 

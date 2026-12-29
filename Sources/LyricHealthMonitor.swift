@@ -138,15 +138,17 @@ final class LyricHealthMonitor {
         }
 
         if let pending = episode {
-            let recovered: Bool
-            switch pending.reason {
-            case .slowLookup, .filteredCandidates, .lostTimeline, .staleTrack:
-                recovered = sample.ready && sample.matchesTimeline && !sample.stale
-            case .stalledLine: recovered = sample.ready && sample.matchesTimeline
-            }
-            if recovered {
-                record("recovered", pending, sample, now)
-                episode = nil
+            let verifiedTimeline = sample.ready && sample.hasReference && sample.matchesTimeline && !sample.stale
+            if verifiedTimeline {
+                if sample.expectsText && sample.showingText {
+                    record("recovered", pending, sample, now)
+                    episode = nil
+                } else {
+                    let expires = (pending.attempted ?? pending.detected).addingTimeInterval(45)
+                    if now < expires { return Decision(wake: min(wake ?? expires, expires)) }
+                    record("timelineReadyInGap", pending, sample, now)
+                    episode = nil
+                }
             } else if (sample.lookup == .noMatch || sample.lookup == .unverifiedEmpty) && !sample.hasReference {
                 record("noVerifiedLyrics", pending, sample, now)
                 episode = nil
