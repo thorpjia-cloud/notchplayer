@@ -44,7 +44,7 @@ struct PanelAppearance {
     private var isDark: Bool { colorScheme == .dark }
     private var surfaceColor: NSColor {
         isDark ? NSColor(srgbRed: 23 / 255, green: 36 / 255, blue: 42 / 255, alpha: 0.73)
-               : NSColor(srgbRed: 159 / 255, green: 173 / 255, blue: 179 / 255, alpha: 0.34)
+               : NSColor(srgbRed: 171 / 255, green: 171 / 255, blue: 171 / 255, alpha: 0.34)
     }
     var backdropMaterial: NSVisualEffectView.Material { isDark ? .popover : .underWindowBackground }
     var backdropOpacity: CGFloat {
