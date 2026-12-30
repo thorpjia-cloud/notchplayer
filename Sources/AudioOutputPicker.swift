@@ -126,20 +126,30 @@ enum SystemAudioOutput {
 
 // Keep the device icon at the left while the title yields room to the volume slider.
 private final class OutputButtonCell: NSButtonCell {
+    static let titleFont = NSFont.systemFont(ofSize: 11, weight: .regular)
+
     var volumeExpansion: CGFloat = 0
     var menuPresented = false
     private var pressed: Bool { isHighlighted || menuPresented }
+    private let leadingInset: CGFloat = 12
+    private let iconSize: CGFloat = 13
+    private let titleGap: CGFloat = 7
+    private let titleTrailingInset: CGFloat = 8
+    private var labelFont: NSFont { font ?? Self.titleFont }
+    private var titleSize: NSSize { (title as NSString).size(withAttributes: [.font: labelFont]) }
+
+    var preferredWidth: CGFloat {
+        leadingInset + iconSize + titleGap + ceil(titleSize.width) + titleTrailingInset
+    }
 
     private func contentRects(_ bounds: NSRect) -> (image: NSRect, title: NSRect) {
-        let icon: CGFloat = 13
-        let compactInset = (AudioOutputStripGeometry.compactDeviceWidth - icon) / 2
-        let x = bounds.minX + 12 + volumeExpansion * (compactInset - 12)
-        let titleX = x + icon + 7
-        let font = self.font ?? .systemFont(ofSize: 10, weight: .medium)
-        let textHeight = ceil((title as NSString).size(withAttributes: [.font: font]).height)
-        return (NSRect(x: x, y: bounds.midY - icon / 2, width: icon, height: icon),
+        let compactInset = (AudioOutputStripGeometry.compactDeviceWidth - iconSize) / 2
+        let x = bounds.minX + leadingInset + volumeExpansion * (compactInset - leadingInset)
+        let titleX = x + iconSize + titleGap
+        let textHeight = ceil(titleSize.height)
+        return (NSRect(x: x, y: bounds.midY - iconSize / 2, width: iconSize, height: iconSize),
                 NSRect(x: titleX, y: bounds.midY - textHeight / 2,
-                       width: max(0, bounds.maxX - titleX - 5), height: textHeight))
+                       width: max(0, bounds.maxX - titleX - titleTrailingInset), height: textHeight))
     }
 
     override func imageRect(forBounds rect: NSRect) -> NSRect { contentRects(rect).image }
@@ -187,7 +197,7 @@ private final class OutputButtonCell: NSButtonCell {
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = .byTruncatingTail
         (title as NSString).draw(in: rects.title, withAttributes: [
-            .font: font ?? .systemFont(ofSize: 10, weight: .medium),
+            .font: labelFont,
             .foregroundColor: tint.withAlphaComponent(titleOpacity),
             .paragraphStyle: paragraph
         ])
@@ -209,16 +219,24 @@ struct AudioOutputStripGeometry {
     let slider: CGRect
     let volumeRegion: CGRect
 
-    init(bounds: CGRect, progress: CGFloat) {
-        let normalWidth = floor(bounds.width * 0.49)
+    init(bounds: CGRect, progress: CGFloat, preferredDeviceWidth: CGFloat) {
+        let defaultDeviceWidth = floor(bounds.width * 0.49)
+        let speakerInset: CGFloat = 9
+        let speakerWidth: CGFloat = 14
+        let sliderOffset = speakerInset + speakerWidth + 5
+        let trailingInset: CGFloat = 10
+        // Short names keep the original split. Longer labels may borrow width
+        // while leaving 58 pt of slider at the normal panel width.
+        let maxDeviceWidth = max(defaultDeviceWidth, bounds.width - sliderOffset - trailingInset - 58)
+        let normalWidth = min(maxDeviceWidth, max(defaultDeviceWidth, preferredDeviceWidth))
         let deviceWidth = normalWidth + (Self.compactDeviceWidth - normalWidth) * progress
         let deviceEndX = bounds.minX + deviceWidth
-        let speakerX = deviceEndX + 9
-        let sliderX = speakerX + 14 + 5
+        let speakerX = deviceEndX + speakerInset
+        let sliderX = deviceEndX + sliderOffset
         device = CGRect(x: bounds.minX, y: bounds.minY, width: deviceWidth, height: bounds.height)
-        speaker = CGRect(x: speakerX, y: bounds.midY - 7, width: 14, height: 14)
+        speaker = CGRect(x: speakerX, y: bounds.midY - speakerWidth / 2, width: speakerWidth, height: speakerWidth)
         slider = CGRect(x: sliderX, y: bounds.midY - 10,
-                        width: max(0, bounds.maxX - 10 - sliderX), height: 20)
+                        width: max(0, bounds.maxX - trailingInset - sliderX), height: 20)
         volumeRegion = CGRect(x: deviceEndX + 1, y: bounds.minY,
                               width: max(0, bounds.maxX - deviceEndX - 1), height: bounds.height)
     }
@@ -269,7 +287,10 @@ final class AudioOutputStripView: NSView {
     private let speaker = NSImageView()
     private let slider = TrackingVolumeSlider()
     private let buttonCell = OutputButtonCell(imageCell: nil)
-    private var geometry: AudioOutputStripGeometry { .init(bounds: bounds, progress: progress) }
+    private var preferredDeviceWidth: CGFloat = 0
+    private var geometry: AudioOutputStripGeometry {
+        .init(bounds: bounds, progress: progress, preferredDeviceWidth: preferredDeviceWidth)
+    }
     private var progress: CGFloat = 0
     private var targetProgress: CGFloat = 0
     private var timer: Timer?
@@ -288,6 +309,7 @@ final class AudioOutputStripView: NSView {
         deviceButton.isBordered = false
         deviceButton.bezelStyle = .inline
         deviceButton.imagePosition = .imageLeading
+        deviceButton.font = OutputButtonCell.titleFont
         deviceButton.image = NSImage(systemSymbolName: AudioOutputDevice.genericSymbol, accessibilityDescription: nil)
         deviceButton.contentTintColor = NSColor(white: 0.97, alpha: 1)
         deviceButton.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
@@ -319,7 +341,10 @@ final class AudioOutputStripView: NSView {
             }
             self.editingChanged(editing)
             // Reconsider the pointer only after native tracking releases the slider.
-            if !editing { self.refreshHover() }
+            if !editing {
+                self.updatePreferredDeviceWidth()
+                self.refreshHover()
+            }
         }
     }
 
@@ -342,6 +367,13 @@ final class AudioOutputStripView: NSView {
         slider.frame = layout.slider
         buttonCell.volumeExpansion = progress
         deviceButton.needsDisplay = true
+    }
+
+    private func updatePreferredDeviceWidth() {
+        let width = buttonCell.preferredWidth
+        guard preferredDeviceWidth != width else { return }
+        preferredDeviceWidth = width
+        applyGeometry()
     }
 
     func update(volume: OutputVolume, isDark: Bool, expanded: Bool, menuPresented: Bool) {
@@ -368,8 +400,8 @@ final class AudioOutputStripView: NSView {
                 deviceButton.title = volume.outputName
                 deviceButton.image = NSImage(systemSymbolName: AudioOutputDevice.genericSymbol, accessibilityDescription: nil)
             }
+            if !dragging { updatePreferredDeviceWidth() }
         }
-        deviceButton.font = .systemFont(ofSize: 10, weight: isDark ? .regular : .medium)
         deviceButton.toolTip = "播放设备：\(volume.outputName)"
         deviceButton.setAccessibilityLabel("播放设备：\(volume.outputName)")
         let speakerName = volume.value == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill"
