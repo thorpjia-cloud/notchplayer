@@ -13,6 +13,10 @@ private final class FixtureClock {
         try await recoveryWithoutMediaEvents(directory.appendingPathComponent("pipeline"))
         try await retryNetEaseWithWiderSearch(directory.appendingPathComponent("wider-search"))
         try await retryNativeConflictOnPlayback(directory.appendingPathComponent("native-conflict"))
+        try await nativeConflictWakesWithoutFrames(directory.appendingPathComponent("native-wake"))
+        try await nativeVisibilityDefersLookup()
+        await nativeIncompleteAndDurationReplay()
+        try await nativeFailureSharesWakeBudget()
         await resolveNativeConflictFromCacheReader()
         try await catalogExclusionsAndRateLimit(directory.appendingPathComponent("catalog"))
         print("PASS timed lyric monitoring, held-off recovery, misclassification guards, restart, rotation and trial expiry")
@@ -351,6 +355,151 @@ private final class FixtureClock {
         precondition(condition(), reason)
     }
 
+    private static func nativeTrack(id: String? = nil) -> ArtworkState.Track {
+        var metadata = ["title": "Sample Track", "artist": "Fixture Artist", "album": "Fixture Record",
+                        "bundleIdentifier": ArtworkState.Track.netEaseSource]
+        metadata["uniqueIdentifier"] = id
+        return ArtworkState.Track(metadata)!
+    }
+
+    @MainActor private static func nativeConflictWakesWithoutFrames(_ directory: URL) async throws {
+        for monitored in [false, true] {
+            let start = Date().addingTimeInterval(-4)
+            let clock = FixtureClock(start)
+            let progress = PlaybackProgress()
+            progress.update(elapsed: 16, timestamp: start, rate: 1, duration: 100, playing: true, available: true)
+            let trial = DateInterval(start: start.addingTimeInterval(-60), duration: 1800)
+            let journal = LyricHealthJournal(directory: directory, version: "fixture", trial: trial, now: { clock.now })
+            let monitor = monitored ? LyricHealthMonitor(trial: trial, journal: journal) : nil
+            let transport = NativeConflictTransport()
+            let oracle = NativeIDFixture()
+            let lyrics = CompactLyrics(progress: progress, now: { clock.now }, health: monitor,
+                                       resolveNativeID: { oracle.resolve($0) }, requestData: transport.request)
+            lyrics.setPresentation(width: 180, visible: true)
+            lyrics.update(track: nativeTrack(), duration: 100)
+            await waitFor("initial edition conflict") { !lyrics.canHint && transport.lyricIDs == ["41", "42"] }
+
+            if monitored { lyrics.setPresentation(width: 180, visible: false) }
+            // The provider ID arrives after the ordinary three-second media check can run,
+            // but no media event accompanies it.
+            clock.now = start.addingTimeInterval(4)
+            oracle.set("43")
+            clock.now = start.addingTimeInterval(6)
+            if monitored {
+                try await Task.sleep(for: .milliseconds(1150))
+                precondition(oracle.checks == 1 && transport.lyricIDs == ["41", "42"])
+                lyrics.setPresentation(width: 180, visible: true)
+            }
+            await waitFor("one local wake must recover the edition without a media frame") { lyrics.ready && !lyrics.line.text.isEmpty }
+            precondition(oracle.checks == 2 && transport.searches == 1 && transport.lyricIDs == ["41", "42", "43"])
+            lyrics.setPresentation(width: 0, visible: false)
+        }
+        print("PASS bounded NetEase conflict wake with monitoring off and return to visibility with monitoring on")
+    }
+
+    @MainActor private static func nativeVisibilityDefersLookup() async throws {
+        for hiddenByGesture in [false, true] {
+            let transport = NativeConflictTransport()
+            let oracle = NativeIDFixture()
+            let lyrics = CompactLyrics(progress: PlaybackProgress(), resolveNativeID: { oracle.resolve($0) },
+                                       requestData: transport.request)
+            lyrics.setPresentation(width: 180, visible: false, lookupVisible: hiddenByGesture)
+            lyrics.setTrackHidden(hiddenByGesture)
+            lyrics.update(track: nativeTrack(), duration: 100)
+            try await Task.sleep(for: .milliseconds(100))
+            precondition(transport.searches == 0)
+            lyrics.setPresentation(width: 180, visible: true)
+            if hiddenByGesture { lyrics.setTrackHidden(false) }
+            await waitFor("reopening after a deferral must immediately search once") { !lyrics.canHint && transport.lyricIDs.count == 2 }
+            precondition(transport.searches == 1)
+            lyrics.setPresentation(width: 0, visible: false)
+        }
+
+        let transport = NativeConflictTransport()
+        transport.holdSearch = true
+        let lyrics = CompactLyrics(progress: PlaybackProgress(), resolveNativeID: { _ in nil }, requestData: transport.request)
+        lyrics.setPresentation(width: 180, visible: true)
+        lyrics.update(track: nativeTrack(), duration: 100)
+        await waitFor("catalog search is in flight") { transport.pendingSearch != nil }
+        lyrics.setPresentation(width: 180, visible: false)
+        transport.releaseSearch()
+        try await Task.sleep(for: .milliseconds(100))
+        precondition(transport.lyricIDs.isEmpty)
+        lyrics.setPresentation(width: 180, visible: true)
+        await waitFor("closing the panel after an interrupted candidate lookup") { !lyrics.canHint && transport.lyricIDs.count == 2 }
+        precondition(transport.searches == 2)
+        lyrics.setPresentation(width: 0, visible: false)
+        print("PASS collapsed and gesture-hidden NetEase requests resume immediately after deferral")
+    }
+
+    @MainActor private static func nativeIncompleteAndDurationReplay() async {
+        for mode in [NativePayloadTransport.Mode.incomplete, .shortDuration, .noLyric, .legacyLyrics] {
+            let start = Date().addingTimeInterval(-9)
+            let clock = FixtureClock(start)
+            let progress = PlaybackProgress()
+            progress.update(elapsed: 45, timestamp: start, rate: 1, duration: 100, playing: true, available: true)
+            let transport = NativePayloadTransport(mode)
+            let lyrics = CompactLyrics(progress: progress, now: { clock.now }, requestData: transport.request)
+            let track = nativeTrack(id: "43")
+            lyrics.setPresentation(width: 180, visible: true)
+            lyrics.update(track: track, duration: mode == .shortDuration ? 20 : 100)
+            await waitFor("first NetEase attempt completes") { transport.attempts >= 2 }
+            if mode == .legacyLyrics {
+                await waitFor("the legacy interface can return words when v1 says nolyric") { lyrics.ready && !lyrics.line.text.isEmpty }
+                precondition(transport.attempts == 2)
+                lyrics.setPresentation(width: 0, visible: false)
+                continue
+            }
+            precondition(!lyrics.ready)
+            if mode == .shortDuration {
+                lyrics.update(track: track, duration: 100)
+            } else {
+                clock.now = start.addingTimeInterval(11)
+            }
+            if mode == .noLyric {
+                lyrics.update(track: track, duration: 100)
+                precondition(!lyrics.ready && transport.attempts == 2 && !lyrics.canHint)
+            } else {
+                await waitFor("incomplete or rejected timeline must recover without a 600-second miss") {
+                    lyrics.ready && !lyrics.line.text.isEmpty
+                }
+                precondition(transport.attempts == 3)
+            }
+            lyrics.setPresentation(width: 0, visible: false)
+        }
+        print("PASS incomplete NetEase payload wakes once, corrected duration revalidates, and confirmed misses stay cached")
+    }
+
+    @MainActor private static func nativeFailureSharesWakeBudget() async throws {
+        let start = Date().addingTimeInterval(-22)
+        let clock = FixtureClock(start)
+        let progress = PlaybackProgress()
+        progress.update(elapsed: 22, timestamp: start, rate: 0, duration: 100, playing: false, available: true)
+        let transport = NativePayloadTransport(.rateLimited)
+        let lyrics = CompactLyrics(progress: progress, now: { clock.now }, requestData: transport.request)
+        let track = nativeTrack(id: "43")
+        lyrics.setPresentation(width: 180, visible: true)
+        lyrics.update(track: track, duration: 100)
+        await waitFor("first request observes Retry-After") { transport.attempts == 1 }
+
+        clock.now = start.addingTimeInterval(11)
+        lyrics.setPresentation(width: 0, visible: false)
+        lyrics.update(track: track, duration: 101)
+        lyrics.setPresentation(width: 180, visible: true)
+        try await Task.sleep(for: .milliseconds(75))
+        precondition(transport.attempts == 1, "Reopening and duration correction must preserve the network deadline")
+
+        clock.now = start.addingTimeInterval(13)
+        progress.update(elapsed: 22, timestamp: clock.now, rate: 1, duration: 101, playing: true, available: true)
+        lyrics.update(track: track, duration: 101)
+        await waitFor("the media frame makes the due retry") { transport.attempts == 3 }
+        clock.now = start.addingTimeInterval(24)
+        try await Task.sleep(for: .milliseconds(1150))
+        precondition(transport.attempts == 3, "A media-triggered retry must spend the same no-frame wake budget")
+        lyrics.setPresentation(width: 0, visible: false)
+        print("PASS Retry-After survives reopening and same-ID duration updates; due media retry consumes the single wake")
+    }
+
     @MainActor private static func resolveNativeConflictFromCacheReader() async {
         typealias Reader = NetEasePlaybackCache.Reader
         let start = Date()
@@ -451,9 +600,18 @@ private final class NativeIDFixture: @unchecked Sendable {
 @MainActor private final class NativeConflictTransport {
     private(set) var searches = 0
     private(set) var lyricIDs: [String] = []
+    var holdSearch = false
+    private(set) var pendingSearch: CheckedContinuation<Void, Never>?
     var holdVerifiedResponse = false
     private(set) var pendingResponse: CheckedContinuation<Void, Never>?
     private(set) var deliveredLate = false
+
+    func releaseSearch() {
+        holdSearch = false
+        let pending = pendingSearch
+        pendingSearch = nil
+        pending?.resume()
+    }
 
     func releaseHeldResponse() {
         let pending = pendingResponse
@@ -468,6 +626,7 @@ private final class NativeIDFixture: @unchecked Sendable {
         switch url.path {
         case "/api/search/get/web":
             searches += 1
+            if holdSearch { await withCheckedContinuation { pendingSearch = $0 } }
             let tracks: [[String: Any]] = [41, 42, 43].map { id in
                 ["id": id, "name": "Sample Track", "artists": [["name": "Fixture Artist"]],
                  "album": ["name": "Fixture Record"], "duration": 100_000]
@@ -488,6 +647,29 @@ private final class NativeIDFixture: @unchecked Sendable {
         default:
             preconditionFailure("Unexpected native conflict request")
         }
+        return (try JSONSerialization.data(withJSONObject: body),
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+    }
+}
+
+@MainActor private final class NativePayloadTransport {
+    enum Mode { case incomplete, shortDuration, noLyric, legacyLyrics, rateLimited }
+    let mode: Mode
+    private(set) var attempts = 0
+
+    init(_ mode: Mode) { self.mode = mode }
+
+    func request(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        let url = request.url!
+        precondition(url.host == "music.163.com" && url.path.hasPrefix("/api/song/lyric"))
+        attempts += 1
+        if mode == .rateLimited && attempts == 1 {
+            return (Data(), HTTPURLResponse(url: url, statusCode: 429, httpVersion: nil, headerFields: ["Retry-After": "12"])!)
+        }
+        let body: [String: Any]
+        if (mode == .noLyric || mode == .legacyLyrics) && attempts == 1 { body = ["code": 200, "nolyric": true] }
+        else if (mode == .incomplete && attempts <= 2) || mode == .noLyric || mode == .rateLimited { body = ["code": 200] }
+        else { body = ["code": 200, "lrc": ["lyric": "[00:40]First phrase\n[00:50]Verified phrase"]] }
         return (try JSONSerialization.data(withJSONObject: body),
                 HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
     }

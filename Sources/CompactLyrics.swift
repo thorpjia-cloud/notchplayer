@@ -222,6 +222,14 @@ final class CompactLyrics: ObservableObject {
         var checkedAfterResume = false
     }
     private var nativeConflictRetry: NativeConflictRetry?
+    private struct NativeLookupFailure {
+        var id: String?
+        let canWake: Bool
+        let durationMismatch: Bool
+    }
+    private var nativeFailure: NativeLookupFailure?
+    private var usedNativeFailureWake = false
+    private var nativeRetryTimer: Timer?
     private var netEasePlayback: NetEasePlaybackCache.Playback?
     private var netEasePausedMicros: Double?
     private var catalogPausedUntil: [CatalogProvider: Date] = [:]
@@ -287,6 +295,7 @@ final class CompactLyrics: ObservableObject {
 
     deinit {
         timer?.invalidate()
+        nativeRetryTimer?.invalidate()
         healthTimer?.invalidate()
         request?.cancel()
     }
@@ -294,6 +303,11 @@ final class CompactLyrics: ObservableObject {
     func setTrackHidden(_ hidden: Bool) {
         guard hiddenForTrack != hidden else { return }
         hiddenForTrack = hidden
+        if !hidden, case .netEase = track, visible, lookupVisible, cues.isEmpty {
+            retryNativeIDForConflict(allowOrdinaryCheck: true)
+            load()
+        }
+        scheduleNativeRetry()
         checkHealth()
     }
 
@@ -301,7 +315,8 @@ final class CompactLyrics: ObservableObject {
         let a = previous.track, b = next.track
         func compatible(_ x: String, _ y: String) -> Bool { x.isEmpty || y.isEmpty || x == y }
         guard a.source == b.source, a.title == b.title, compatible(a.album, b.album),
-              previous.duration <= 0 || next.duration <= 0 || abs(previous.duration - next.duration) <= 2 else { return false }
+              previous.duration <= 0 || next.duration <= 0 || abs(previous.duration - next.duration) <= 2
+                || (a.source == ArtworkState.Track.netEaseSource && a == b) else { return false }
         if let first = a.providerTrackID, let second = b.providerTrackID, first != second { return false }
         if compatible(a.artist, b.artist) { return true }
         // NetEase alternates between the lead artist and the complete credit list.
@@ -310,7 +325,7 @@ final class CompactLyrics: ObservableObject {
     }
 
     func setPresentation(width: CGFloat, visible: Bool, lookupVisible: Bool? = nil) {
-        defer { checkHealth() }
+        defer { scheduleNativeRetry(); checkHealth() }
         let lookupVisible = lookupVisible ?? visible
         let resized = self.width != width
         let returnedToLyrics = width > 0 && visible && lookupVisible
@@ -321,10 +336,13 @@ final class CompactLyrics: ObservableObject {
         if width == 0 {
             request?.cancel()
             request = nil
-            nextLookup = .distantPast
+            switch track {
+            case .netEase: break
+            default: nextLookup = .distantPast
+            }
             setCues([])
         } else {
-            if returnedToLyrics && cues.isEmpty { retryNativeIDForConflict(allowOrdinaryCheck: false) }
+            if returnedToLyrics && cues.isEmpty { retryNativeIDForConflict(allowOrdinaryCheck: true) }
             if resized { load() }
             else {
                 refresh()
@@ -334,7 +352,7 @@ final class CompactLyrics: ObservableObject {
     }
 
     func update(track: ArtworkState.Track?, duration: Double = 0, metadata: [String: Any] = [:]) {
-        defer { checkHealth() }
+        defer { scheduleNativeRetry(); checkHealth() }
         var resetHidden = false
         if let track {
             let next = ArtworkState.AlbumTrack(track: track, duration: duration)
@@ -398,19 +416,33 @@ final class CompactLyrics: ObservableObject {
         }
         if resetHidden { healthTrack = UUID() }
         if self.track != candidate || restartedPlayback {
-            netEasePlayback = observedPlayback
+            let correctingNativeDuration: Bool
+            if case .netEase(let previous) = self.track, case .netEase(let next) = candidate {
+                let sameProviderID = previous.track.providerTrackID.map { $0 == next.track.providerTrackID } ?? false
+                correctingNativeDuration = !restartedPlayback && (previous.track == next.track || sameProviderID)
+                    && previous.duration != next.duration
+            } else { correctingNativeDuration = false }
+            if !correctingNativeDuration || observedPlayback != nil { netEasePlayback = observedPlayback }
             self.track = candidate
             lookupRevision = UUID()
             healthTimeline = nil
             filteredMiss = false
             knownUntimedMiss = false
             nativeConflictRetry = nil
+            if correctingNativeDuration {
+                // Only the provider can carry its stable ID across a duration correction.
+                // Recheck local matches against the new duration after any real cooldown.
+                nativeFailure?.id = nil
+            } else {
+                nativeFailure = nil
+                usedNativeFailureWake = false
+            }
             healthProvider = nil
             healthStage = nil
             updateHint()
             request?.cancel()
             request = nil
-            nextLookup = .distantPast
+            if nativeFailure == nil || nativeFailure?.durationMismatch == true { nextLookup = .distantPast }
             if line != .empty { line = .empty }
             lineOwner = nil
             setCues([])
@@ -446,11 +478,12 @@ final class CompactLyrics: ObservableObject {
             nativeConflictRetry = retry
             return
         }
-        guard request == nil, width > 0, visible, lookupVisible, !hiddenForTrack,
+        guard request == nil, nativeFailure == nil, nativeRetryEligible,
               now() >= (catalogPausedUntil[.netEase] ?? .distantPast) else { return }
 
         if retry.sawPause && !retry.checkedAfterResume {
             retry.checkedAfterResume = true
+            if allowOrdinaryCheck && now() >= retry.ordinaryCheckAt { retry.checkedWhilePlaying = true }
         } else if allowOrdinaryCheck, !retry.checkedWhilePlaying, now() >= retry.ordinaryCheckAt {
             retry.checkedWhilePlaying = true
         } else {
@@ -462,10 +495,45 @@ final class CompactLyrics: ObservableObject {
         load(onlyVerifiedNativeID: true)
     }
 
+    private var nativeRetryEligible: Bool {
+        width > 0 && visible && lookupVisible && !hiddenForTrack && cues.isEmpty && progress.isAdvancing
+            && (progress.duration == 0 || progress.position(at: now()) < progress.duration)
+    }
+
+    private func scheduleNativeRetry() {
+        nativeRetryTimer?.invalidate()
+        nativeRetryTimer = nil
+        guard case .netEase = track, nativeRetryEligible, request == nil else { return }
+        let blockedUntil = catalogPausedUntil[.netEase] ?? .distantPast
+        let fireAt: Date
+        if let failure = nativeFailure {
+            guard failure.canWake && !usedNativeFailureWake else { return }
+            fireAt = max(nextLookup, blockedUntil)
+        } else if let conflict = nativeConflictRetry, !conflict.checkedWhilePlaying {
+            fireAt = max(conflict.ordinaryCheckAt.addingTimeInterval(2), blockedUntil)
+            guard max(now(), fireAt) < conflict.expires else { return }
+        } else { return }
+
+        let revision = lookupRevision
+        let timer = Timer(fire: max(fireAt, now()), interval: 0, repeats: false) { [weak self] _ in
+            guard let self, self.lookupRevision == revision else { return }
+            self.nativeRetryTimer = nil
+            guard self.nativeRetryEligible, self.request == nil else { return }
+            if self.nativeFailure != nil {
+                self.load()
+            } else {
+                self.retryNativeIDForConflict(allowOrdinaryCheck: true)
+            }
+            self.scheduleNativeRetry()
+        }
+        nativeRetryTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
     private func load(widenNetEaseSearch: Bool = false, onlyVerifiedNativeID: Bool = false) {
         guard width > 0, let track else { setCues([]); return }
         guard request == nil, onlyVerifiedNativeID || now() >= nextLookup else { return }
-        if let retry = nativeConflictRetry, !onlyVerifiedNativeID {
+        if let retry = nativeConflictRetry, !onlyVerifiedNativeID, nativeFailure == nil {
             // Keep the original cache lifetime across panel visibility changes.
             guard now() >= retry.expires else { return }
             nativeConflictRetry = nil
@@ -484,15 +552,20 @@ final class CompactLyrics: ObservableObject {
             return
         }
         guard case .netEase(let song) = track else { return }
+        if nativeFailure != nil && (!lookupVisible || hiddenForTrack) { return }
         if let until = catalogPausedUntil[.netEase], now() < until {
             nextLookup = max(nextLookup, until)
             healthProvider = .netEase
             healthStage = .rateLimited
             return
         }
+        let retryID = nativeFailure?.id
         request = Task { @MainActor [weak self, resolveNativeID] in
-            let id = await Task.detached(priority: .utility) { resolveNativeID(song) }.value
+            let id: String?
+            if let retryID { id = retryID }
+            else { id = await Task.detached(priority: .utility) { resolveNativeID(song) }.value }
             guard !Task.isCancelled, let self, self.track == track, self.lookupRevision == revision else { return }
+            defer { self.scheduleNativeRetry() }
             let evidence = LookupEvidence(widenNetEaseSearch:
                 widenNetEaseSearch && self.health?.active(at: self.now()) == true)
             if onlyVerifiedNativeID && (!self.visible || !self.lookupVisible || self.hiddenForTrack || !self.progress.isAdvancing) {
@@ -503,7 +576,10 @@ final class CompactLyrics: ObservableObject {
             if let id, id != "0", !id.isEmpty, id.utf8.count <= 20,
                id.utf8.allSatisfy({ (48...57).contains($0) }) {
                 key = .netEase(id)
-            } else if self.lookupVisible, !self.hiddenForTrack, let search = CatalogLyrics(nativeNetEase: song) {
+            } else if !self.lookupVisible || self.hiddenForTrack {
+                self.request = nil
+                return
+            } else if let search = CatalogLyrics(nativeNetEase: song) {
                 key = .netEaseSearch(search)
                 if let candidates = self.cachedLookup(for: key)?.nativeCandidates, !candidates.isEmpty {
                     let verified = await self.playbackCacheID(candidates, revision: revision, waitForReader: !onlyVerifiedNativeID)
@@ -529,30 +605,53 @@ final class CompactLyrics: ObservableObject {
                 self.applyLookup(entry)
                 return
             }
+            if self.nativeFailure != nil {
+                guard self.lookupVisible, !self.hiddenForTrack else { self.request = nil; return }
+                // Media, presentation and the one-shot wake share the same due retry.
+                self.usedNativeFailureWake = true
+            }
             let response: CatalogResult<[LyricCue]>
             switch key {
             case .netEase(let id):
-                response = await self.fetchNetEaseID(id, duration: song.duration, evidence: evidence)
+                response = await self.fetchNetEaseID(id, duration: song.duration, evidence: evidence, native: true)
             case .netEaseSearch(let search):
                 response = await self.fetchNetEaseCatalog(search, evidence: evidence, nativeRevision: revision)
             case .catalog:
                 preconditionFailure("A native lookup cannot use the cross-provider cache")
             }
             guard !Task.isCancelled, self.track == track, self.lookupRevision == revision else { return }
+            if case .deferred = response {
+                self.request = nil
+                if self.lookupVisible && !self.hiddenForTrack { self.load() }
+                return
+            }
             self.healthProvider = .netEase
             self.healthStage = response.failureStage
+            if let verified = evidence.playbackID { key = .netEase(String(verified)) }
             if case .found(let cues) = response {
                 // A file-backed result belongs to the confirmed ID. Another playback with
                 // identical metadata must independently identify its recording.
-                if let verified = evidence.playbackID { key = .netEase(String(verified)) }
                 self.finishLookup(cues, key: key, filtered: evidence.suspiciousMiss || evidence.nativeIDConflict,
                                   knownUntimed: evidence.explicitlyUntimed && !evidence.nativeIDConflict,
                                   nativeIDConflict: evidence.nativeIDConflict,
                                   nativeCandidates: evidence.nativeIDConflict ? evidence.nativeCandidates : [])
             } else {
-                if case .paused(let end) = response { self.catalogPausedUntil[.netEase] = end }
-                self.finishLookup(nil, key: nil)
-                if case .paused(let end) = response { self.nextLookup = max(self.nextLookup, end) }
+                let id: String?
+                if case .netEase(let verified) = key { id = verified } else { id = nil }
+                self.request = nil
+                self.nextLookup = self.now().addingTimeInterval(10)
+                switch response {
+                case .paused(let end):
+                    self.catalogPausedUntil[.netEase] = end
+                    self.nextLookup = max(self.nextLookup, end)
+                    self.nativeFailure = NativeLookupFailure(id: id, canWake: true, durationMismatch: false)
+                case .timedOut, .temporaryFailure, .invalidResponse:
+                    self.nativeFailure = NativeLookupFailure(id: id, canWake: true, durationMismatch: false)
+                case .durationMismatch:
+                    self.nativeFailure = NativeLookupFailure(id: id, canWake: true, durationMismatch: true)
+                default:
+                    self.nativeFailure = NativeLookupFailure(id: id, canWake: false, durationMismatch: false)
+                }
                 self.checkHealth()
             }
         }
@@ -588,6 +687,7 @@ final class CompactLyrics: ObservableObject {
     }
 
     private func applyLookup(_ entry: CachedLookup) {
+        nativeFailure = nil
         if entry.nativeIDConflict {
             if nativeConflictRetry == nil {
                 nativeConflictRetry = NativeConflictRetry(ordinaryCheckAt: now().addingTimeInterval(3), expires: entry.expires)
@@ -617,6 +717,8 @@ final class CompactLyrics: ObservableObject {
         case temporaryFailure
         case paused(until: Date)
         case invalidResponse
+        case durationMismatch
+        case deferred
         case unavailable
 
         func recoveryDate(at now: Date) -> Date? {
@@ -632,6 +734,7 @@ final class CompactLyrics: ObservableObject {
             case .timedOut: return .timedOut
             case .temporaryFailure: return .temporaryFailure
             case .invalidResponse: return .invalidResponse
+            case .durationMismatch: return .durationMismatch
             default: return nil
             }
         }
@@ -641,9 +744,9 @@ final class CompactLyrics: ObservableObject {
             case .timedOut: return .timeout
             case .temporaryFailure: return .temporarilyUnavailable
             case .paused: return .rateLimited
-            case .invalidResponse: return .invalidResponse
+            case .invalidResponse, .durationMismatch: return .invalidResponse
             case .unavailable: return .unavailable
-            case .found: return nil
+            case .found, .deferred: return nil
             }
         }
 
@@ -654,6 +757,8 @@ final class CompactLyrics: ObservableObject {
             case .temporaryFailure: return .temporaryFailure
             case .paused(let date): return .paused(until: date)
             case .invalidResponse: return .invalidResponse
+            case .durationMismatch: return .durationMismatch
+            case .deferred: return .deferred
             case .unavailable: return .unavailable
             }
         }
@@ -725,7 +830,7 @@ final class CompactLyrics: ObservableObject {
                 search.retries[provider] = result.recoveryDate(at: now())
             case .timedOut, .temporaryFailure:
                 search.retries[provider] = result.recoveryDate(at: now())
-            case .invalidResponse, .unavailable:
+            case .invalidResponse, .durationMismatch, .deferred, .unavailable:
                 break
             }
         }
@@ -931,10 +1036,12 @@ final class CompactLyrics: ObservableObject {
     private func fetchNetEaseCatalog(_ song: CatalogLyrics, evidence: LookupEvidence?,
                                     nativeRevision: UUID? = nil) async -> CatalogResult<[LyricCue]> {
         let nativeFallback = nativeRevision != nil
+        if nativeFallback && (!lookupVisible || hiddenForTrack) { return .deferred }
         var search = await fetchNetEaseIDs(song, includeArtist: true, evidence: evidence, nativeFallback: nativeFallback)
         // A combined query can omit the exact track from the result window. Broaden
         // discovery only when there were no matches and the edition can be checked.
         if case .found(let ids) = search, ids.isEmpty, !song.album.isEmpty, !Task.isCancelled {
+            if nativeFallback && (!lookupVisible || hiddenForTrack) { return .deferred }
             // A monitored retry after rejection can inspect more candidates using
             // the same search fields. Every returned candidate goes through the same matcher.
             let limit = evidence?.widenNetEaseSearch == true ? 30 : 15
@@ -951,18 +1058,22 @@ final class CompactLyrics: ObservableObject {
         if let nativeRevision, let evidence, ids.count > 1 {
             evidence.nativeCandidates = ids
             let verified = await playbackCacheID(ids, revision: nativeRevision, waitForReader: true)
-            guard !Task.isCancelled, lookupVisible, !hiddenForTrack else { return .unavailable }
+            guard !Task.isCancelled else { return .unavailable }
+            guard lookupVisible, !hiddenForTrack else { return .deferred }
             if let id = verified {
                 evidence.playbackID = id
                 if let cached = cachedLookup(for: .netEase(String(id))) { return .found(cached.cues) }
-                return await fetchNetEaseID(String(id), duration: song.duration, evidence: evidence).decode { song.netEaseCues($0) }
+                return await fetchNetEaseID(String(id), duration: song.duration, evidence: evidence, native: true)
+                    .decode { song.netEaseCues($0) }
             }
         }
 
         var best: [LyricCue] = []
         for id in ids {
             guard !Task.isCancelled else { return .unavailable }
-            let response = await fetchNetEaseID(String(id), duration: song.duration, evidence: evidence).decode { song.netEaseCues($0) }
+            if nativeFallback && (!lookupVisible || hiddenForTrack) { return .deferred }
+            let response = await fetchNetEaseID(String(id), duration: song.duration, evidence: evidence, native: nativeFallback)
+                .decode { song.netEaseCues($0) }
             guard case .found(let cues) = response else { return response }
             guard !cues.isEmpty else {
                 // One playable alias is insufficient to establish agreement if another
@@ -1040,20 +1151,44 @@ final class CompactLyrics: ObservableObject {
         }
     }
 
-    private func fetchNetEaseID(_ id: String, duration: TimeInterval, evidence: LookupEvidence? = nil) async -> CatalogResult<[LyricCue]> {
-        func decode(_ data: Data) -> [LyricCue]? {
-            guard let result = try? JSONDecoder().decode(NetEaseLyricResponse.self, from: data),
-                  result.code == 200 else { return nil }
-            if result.nolyric == true { evidence?.explicitlyUntimed = true }
-            return result.cues(duration: duration)
+    private func fetchNetEaseID(_ id: String, duration: TimeInterval, evidence: LookupEvidence? = nil,
+                                native: Bool = false) async -> CatalogResult<[LyricCue]> {
+        var confirmedUntimed = false
+        var missingFields = false
+        func decode(_ response: CatalogResult<Data>) -> CatalogResult<[LyricCue]> {
+            var durationMismatch = false
+            confirmedUntimed = false
+            missingFields = false
+            let decoded = response.decode { data -> [LyricCue]? in
+                guard let payload = try? JSONDecoder().decode(NetEaseLyricResponse.self, from: data),
+                      payload.code == 200 else { return nil }
+                if payload.nolyric == true {
+                    confirmedUntimed = true
+                    evidence?.explicitlyUntimed = true
+                } else if native, payload.lrc?.lyric == nil, payload.yrc?.lyric == nil {
+                    missingFields = true
+                    return nil
+                }
+                let cues = payload.cues(duration: duration)
+                if native, cues.isEmpty, duration > 0, !payload.cues(duration: 0).isEmpty {
+                    durationMismatch = true
+                    return nil
+                }
+                return cues
+            }
+            return durationMismatch ? .durationMismatch : decoded
         }
         let newer = URL(string: "https://music.163.com/api/song/lyric/v1?id=\(id)&lv=-1&yv=0")!
-        let result = await catalogData(newer).decode(decode)
+        let result = decode(await catalogData(newer))
         if case .found(let cues) = result, !cues.isEmpty { return result }
         if case .paused = result { return result }
+        let newerConfirmedUntimed = confirmedUntimed
+        let newerMissingFields = missingFields
         guard !Task.isCancelled else { return .unavailable }
         let legacy = URL(string: "https://music.163.com/api/song/lyric?id=\(id)&lv=1")!
-        let fallback = await catalogData(legacy).decode(decode)
+        let fallback = decode(await catalogData(legacy))
+        if native && ((newerConfirmedUntimed && missingFields) || (confirmedUntimed && newerMissingFields)) { return .found([]) }
+        if case .durationMismatch = result, case .invalidResponse = fallback { return result }
         // An empty legacy response cannot establish a miss while the richer source is unreachable.
         if case .found(let cues) = fallback, cues.isEmpty, let failure = result.incompleteSearch {
             return failure
@@ -1125,7 +1260,8 @@ final class CompactLyrics: ObservableObject {
         else { lookup = nextLookup > instant ? .retrying : .waiting }
         let stale = (cueOwner.map { $0 != lookupRevision } ?? false)
             || (!line.text.isEmpty && lineOwner != lookupRevision)
-        let canRetryAt = track == nil || nativeConflictRetry != nil ? Date.distantFuture
+        let nativeRetryHandled = nativeFailure.map { $0.canWake || usedNativeFailureWake } ?? false
+        let canRetryAt = track == nil || nativeConflictRetry != nil || nativeRetryHandled ? Date.distantFuture
             : lookupStartedAt?.addingTimeInterval(75) ?? (filteredMiss ? instant : nextLookup)
         let source: LyricHealthMonitor.Source
         switch presentationTrack?.track.source {
