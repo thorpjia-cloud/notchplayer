@@ -2,20 +2,53 @@ import AppKit
 import SwiftUI
 import CoreAudio
 
-struct AudioOutputDevice {
+struct AudioOutputDevice: Equatable {
     let id: AudioDeviceID
     let name: String
     let transport: UInt32
 
-    var symbol: String {
+    static let genericSymbol = "speaker.wave.2"
+
+    fileprivate var shortProductName: String {
+        // Only strip an explicit possessive prefix from recognizable AirPods model names.
+        let pattern = #"^.+?(?:['’]s\s+|的\s*)(AirPods(?: Pro| Max)?(?: [1-4])?)$"#
+        guard let range = name.range(of: pattern, options: [.regularExpression, .caseInsensitive]),
+              range == name.startIndex..<name.endIndex,
+              let suffix = name.range(of: #"AirPods(?: Pro| Max)?(?: [1-4])?$"#, options: [.regularExpression, .caseInsensitive]) else { return name }
+        return String(name[suffix])
+    }
+
+    private var modelSymbol: String? {
+        guard transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE else { return nil }
+        let product = shortProductName.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased().replacingOccurrences(of: #"^apple\s+"#, with: "", options: .regularExpression)
+        switch product {
+        case "airpods pro", "airpods pro 1", "airpods pro 2", "airpods pro 3": return "airpodspro"
+        case "airpods max", "airpods max 1", "airpods max 2": return "airpodsmax"
+        case "airpods 3": return "airpods.gen3"
+        case "airpods 4": return "airpods.gen4"
+        case "airpods", "airpods 1", "airpods 2": return "airpods"
+        default: return nil
+        }
+    }
+
+    private var transportSymbol: String {
         switch transport {
         case kAudioDeviceTransportTypeAirPlay: return "airplayaudio"
-        case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE: return "headphones"
         case kAudioDeviceTransportTypeBuiltIn: return "laptopcomputer"
         case kAudioDeviceTransportTypeHDMI, kAudioDeviceTransportTypeDisplayPort: return "display"
         case kAudioDeviceTransportTypeUSB: return "cable.connector"
-        default: return "speaker.wave.2"
+        // Bluetooth transport can carry speakers as well as headphones.
+        default: return Self.genericSymbol
         }
+    }
+
+    func symbolImage(load: (String) -> NSImage? = { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }) -> NSImage? {
+        if let modelSymbol {
+            if let image = load(modelSymbol) { return image }
+            if modelSymbol.hasPrefix("airpods.gen"), let image = load("airpods") { return image }
+        }
+        return load(transportSymbol) ?? load(Self.genericSymbol)
     }
 }
 
@@ -33,13 +66,17 @@ enum SystemAudioOutput {
 
     static var currentDevice: AudioDeviceID? { uint32(system, kAudioHardwarePropertyDefaultOutputDevice) }
 
-    static func name(of device: AudioDeviceID) -> String {
+    private static func name(of device: AudioDeviceID) -> String {
         var address = AudioObjectPropertyAddress(mSelector: kAudioObjectPropertyName,
                                                 mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
         var name: Unmanaged<CFString>?
         var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
         guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &name) == noErr, let name else { return "音频设备" }
         return name.takeRetainedValue() as String
+    }
+
+    static func deviceInfo(for id: AudioDeviceID) -> AudioOutputDevice {
+        AudioOutputDevice(id: id, name: name(of: id), transport: uint32(id, kAudioDevicePropertyTransportType) ?? 0)
     }
 
     static func devices() -> [AudioOutputDevice] {
@@ -57,26 +94,17 @@ enum SystemAudioOutput {
             guard uint32(id, kAudioDevicePropertyDeviceIsAlive) == 1,
                   uint32(id, kAudioDevicePropertyIsHidden) != 1,
                   uint32(id, kAudioDevicePropertyDeviceCanBeDefaultDevice, scope: kAudioDevicePropertyScopeOutput) == 1 else { return nil }
-            return AudioOutputDevice(id: id, name: name(of: id), transport: uint32(id, kAudioDevicePropertyTransportType) ?? 0)
+            return deviceInfo(for: id)
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
-    private static func shortProductName(_ name: String) -> String {
-        // Only strip an explicit possessive prefix from recognizable AirPods model names.
-        let pattern = #"^.+?(?:['’]s\s+|的\s*)(AirPods(?: Pro| Max)?(?: [1-4])?)$"#
-        guard let range = name.range(of: pattern, options: [.regularExpression, .caseInsensitive]),
-              range == name.startIndex..<name.endIndex,
-              let suffix = name.range(of: #"AirPods(?: Pro| Max)?(?: [1-4])?$"#, options: [.regularExpression, .caseInsensitive]) else { return name }
-        return String(name[suffix])
-    }
-
-    static func displayName(for fullName: String, availableDevices: [AudioOutputDevice]) -> String {
-        let short = shortProductName(fullName)
-        guard short != fullName else { return fullName }
-        let matches = availableDevices.filter {
-            shortProductName($0.name).caseInsensitiveCompare(short) == .orderedSame
+    static func displayName(for device: AudioOutputDevice, availableDevices: @autoclosure () -> [AudioOutputDevice]) -> String {
+        let short = device.shortProductName
+        guard short != device.name else { return device.name }
+        let matches = availableDevices().filter {
+            $0.shortProductName.caseInsensitiveCompare(short) == .orderedSame
         }
-        return matches.count == 1 && matches.first?.name == fullName ? short : fullName
+        return matches.count == 1 && matches.first?.id == device.id ? short : device.name
     }
 
     static func select(_ device: AudioDeviceID) -> OSStatus {
@@ -179,7 +207,7 @@ final class AudioOutputStripView: NSView {
     private let divider = NSBox()
     private let speaker = NSImageView()
     private let slider = TrackingVolumeSlider()
-    private let buttonCell = OutputButtonCell(imageCell: NSImage(systemSymbolName: "airplayaudio", accessibilityDescription: nil))
+    private let buttonCell = OutputButtonCell(imageCell: nil)
     private var geometry: AudioOutputStripGeometry { .init(bounds: bounds, progress: progress) }
     private var progress: CGFloat = 0
     private var targetProgress: CGFloat = 0
@@ -187,12 +215,11 @@ final class AudioOutputStripView: NSView {
     private var dragging = false
     private var active = false
     private var menuPresented = false
-    private var lastOutputName: String?
+    private var lastOutput: AudioOutputDevice?
     var editingChanged: (Bool) -> Void = { _ in }
 
     init(target: AnyObject, deviceAction: Selector, volumeAction: Selector) {
-        let icon = NSImage(systemSymbolName: "airplayaudio", accessibilityDescription: "播放设备")!
-        deviceButton = OutputButton(image: icon, target: target, action: deviceAction)
+        deviceButton = OutputButton(frame: .zero)
         super.init(frame: .zero)
         deviceButton.cell = buttonCell
         deviceButton.target = target
@@ -200,6 +227,7 @@ final class AudioOutputStripView: NSView {
         deviceButton.isBordered = false
         deviceButton.bezelStyle = .inline
         deviceButton.imagePosition = .imageLeading
+        deviceButton.image = NSImage(systemSymbolName: AudioOutputDevice.genericSymbol, accessibilityDescription: nil)
         deviceButton.contentTintColor = .labelColor
         deviceButton.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
         deviceButton.setAccessibilityIdentifier("audio-output-picker")
@@ -271,9 +299,15 @@ final class AudioOutputStripView: NSView {
         }
         if menuPresented && !self.menuPresented { stopAnimation() }
         self.menuPresented = menuPresented
-        if entered || menuChanged || lastOutputName != volume.outputName {
-            lastOutputName = volume.outputName
-            deviceButton.title = SystemAudioOutput.displayName(for: volume.outputName, availableDevices: SystemAudioOutput.devices())
+        if entered || menuChanged || lastOutput != volume.outputDevice {
+            lastOutput = volume.outputDevice
+            if let device = lastOutput {
+                deviceButton.title = SystemAudioOutput.displayName(for: device, availableDevices: SystemAudioOutput.devices())
+                deviceButton.image = device.symbolImage()
+            } else {
+                deviceButton.title = volume.outputName
+                deviceButton.image = NSImage(systemSymbolName: AudioOutputDevice.genericSymbol, accessibilityDescription: nil)
+            }
         }
         deviceButton.font = .systemFont(ofSize: 10, weight: isDark ? .regular : .medium)
         deviceButton.toolTip = "播放设备：\(volume.outputName)"
@@ -395,7 +429,7 @@ struct AudioOutputPicker: NSViewRepresentable {
                 item.target = self
                 item.representedObject = NSNumber(value: device.id)
                 item.state = device.id == current ? .on : .off
-                item.image = NSImage(systemSymbolName: device.symbol, accessibilityDescription: nil)
+                item.image = device.symbolImage()
                 menu.addItem(item)
             }
             if devices.isEmpty {
