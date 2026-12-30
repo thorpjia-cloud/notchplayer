@@ -207,6 +207,7 @@ final class AudioOutputStripView: NSView {
         divider.boxType = .custom
         divider.borderWidth = 0
         divider.fillColor = .separatorColor
+        divider.alphaValue = 0.68
         divider.setAccessibilityElement(false)
         speaker.imageScaling = .scaleProportionallyDown
         speaker.contentTintColor = .secondaryLabelColor

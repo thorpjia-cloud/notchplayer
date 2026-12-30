@@ -41,25 +41,12 @@ struct DeviceCornerBackground: View {
 
     var body: some View {
         let outline = ResolvedContinuousCorner(radius: NotchCorners.contentRadius)
-        let isDark = colorScheme == .dark
-        let relief = isPressed ? 0.32 : 1.0
-        let rimStrength = isPressed ? 0.5 : 1.0
-        let fill: [Color] = isDark
-            ? [.white.opacity(isPressed ? 0.065 : 0.09), .white.opacity(isPressed ? 0.045 : 0.065)]
-            : [Color(white: 0.88 + 0.075 * relief), Color(white: 0.88)]
-        let shadow = isDark ? 0 : 0.11 * relief
+        let fill: [Color] = colorScheme == .dark
+            ? [Color(.sRGB, white: 1, opacity: 0.075), Color(.sRGB, white: 1, opacity: 0.025)]
+            : [Color(.sRGB, white: 1, opacity: 0.22), Color(.sRGB, white: 0.99, opacity: 0.12)]
 
         outline.fill(LinearGradient(colors: fill, startPoint: .top, endPoint: .bottom))
-            .shadow(color: .black.opacity(shadow), radius: isPressed ? 0.6 : 1.45,
-                    y: isPressed ? 0.35 : 1)
-            .overlay {
-                outline.stroke(LinearGradient(colors: [
-                    .white.opacity((isDark ? 0.18 : 0.78) * rimStrength),
-                    isDark ? .white.opacity(0.035) : .clear,
-                    isDark ? .white.opacity(0.035 * rimStrength) : .black.opacity(0.12 * rimStrength)
-                ], startPoint: .top, endPoint: .bottom), lineWidth: isDark ? 0.75 : 1.25)
-                .clipShape(outline)
-            }
+            .opacity(isPressed ? 0.72 : 1)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isPressed)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
