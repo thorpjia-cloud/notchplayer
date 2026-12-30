@@ -40,6 +40,7 @@ final class MediaService: ObservableObject {
     @Published var error: String?
     private var bundleID = "com.apple.Music"
     private var spectrumSource: SpectrumSource?
+    private var excludedNowPlaying = false
     private var elapsed: Double = 0
     private var timestamp = Date()
     private var rate: Double = 1
@@ -131,6 +132,7 @@ final class MediaService: ObservableObject {
         lyrics.update(track: nil)
         journal.mark("listener_stop")
         stopped = true
+        excludedNowPlaying = false
         connectionID = UUID()
         resetArtwork()
         if let terminationObserver { NSWorkspace.shared.notificationCenter.removeObserver(terminationObserver) }
@@ -152,11 +154,27 @@ final class MediaService: ObservableObject {
         return process
     }
     func apply(_ value: [String: Any]) {
+        let parent = value["parentApplicationBundleIdentifier"] as? String
+        let bundle = value["bundleIdentifier"] as? String
+        let identifiedBundle = bundle.flatMap { $0.isEmpty ? nil : $0 }
+            ?? (value["processIdentifier"] as? NSNumber).flatMap { Int32(exactly: $0.int64Value) }
+                .flatMap { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }
         if let processID = session.processID,
            NSRunningApplication(processIdentifier: processID)?.isTerminated != false {
             journal.mark("player_process_gone")
             session.processDidExit(processID)
             assign(\.sessionActive, false)
+        }
+        if SpectrumSource.excludes(parent: parent, bundle: identifiedBundle) {
+            excludedNowPlaying = true
+        } else if identifiedBundle != nil || parent?.isEmpty == false {
+            excludedNowPlaying = false
+        }
+        if excludedNowPlaying {
+            // Keep the last live player. System transport commands would go to
+            // the excluded app until macOS reports a supported source again.
+            if !session.isActive && available { clearPlayback() }
+            return
         }
         guard let title = value["title"] as? String, !title.isEmpty else {
             // A metadata gap is not a stopped player; keep its controls and timeline usable.
@@ -445,7 +463,7 @@ final class MediaService: ObservableObject {
         if self[keyPath: keyPath] != value { self[keyPath: keyPath] = value }
     }
     private func command(_ args: [String]) {
-        guard available else { return }
+        guard available, !excludedNowPlaying else { return }
         let process = makeProcess(args)
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice

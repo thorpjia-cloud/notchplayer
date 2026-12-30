@@ -189,7 +189,9 @@ final class CompactLyrics: ObservableObject {
 
         var cacheKey: CacheKey? {
             switch self {
-            case .netEase(let track): return track.track.providerTrackID.map(CacheKey.netEase)
+            case .netEase(let track):
+                return track.track.providerTrackID.map(CacheKey.netEase)
+                    ?? CatalogLyrics(nativeNetEase: track).map(CacheKey.netEaseSearch)
             case .catalog(let track): return .catalog(track)
             }
         }
@@ -197,11 +199,13 @@ final class CompactLyrics: ObservableObject {
 
     private enum CacheKey: Hashable {
         case netEase(String)
+        case netEaseSearch(CatalogLyrics)
         case catalog(CatalogLyrics)
     }
 
     private let progress: PlaybackProgress
     private let requestData: (URLRequest) async throws -> (Data, URLResponse)
+    private let resolveNativeID: @Sendable (ArtworkState.AlbumTrack) -> String?
     private let now: () -> Date
     private var health: LyricHealthMonitor?
     private var track: Track?
@@ -253,9 +257,13 @@ final class CompactLyrics: ObservableObject {
     }
 
     init(progress: PlaybackProgress, now: @escaping () -> Date = Date.init, health: LyricHealthMonitor? = nil,
+         resolveNativeID: @escaping @Sendable (ArtworkState.AlbumTrack) -> String? = {
+             HighResolutionArtwork.netEaseTrackID(track: $0.track, duration: $0.duration)
+         },
          requestData: @escaping (URLRequest) async throws -> (Data, URLResponse)) {
         self.progress = progress
         self.requestData = requestData
+        self.resolveNativeID = resolveNativeID
         self.now = now
         self.health = health
     }
@@ -401,30 +409,43 @@ final class CompactLyrics: ObservableObject {
             healthStage = .rateLimited
             return
         }
-        request = Task { @MainActor [weak self] in
-            let id = await Task.detached(priority: .utility) {
-                HighResolutionArtwork.netEaseTrackID(track: song.track, duration: song.duration)
-            }.value
+        request = Task { @MainActor [weak self, resolveNativeID] in
+            let id = await Task.detached(priority: .utility) { resolveNativeID(song) }.value
             guard !Task.isCancelled, let self, self.track == track, self.lookupRevision == revision else { return }
-            if let id, let saved = self.cachedCues(for: .netEase(id)), let entry = self.cache[.netEase(id)] {
-                self.request = nil
-                self.applyLookup(saved, expires: entry.expires, filtered: entry.filtered, knownUntimed: entry.knownUntimed)
-                return
-            }
-            guard let id, id != "0", !id.isEmpty, id.utf8.count <= 20,
-                  id.utf8.allSatisfy({ (48...57).contains($0) }) else {
+            let evidence = self.health?.active(at: self.now()) == true
+                ? LookupEvidence(widenNetEaseSearch: widenNetEaseSearch) : nil
+            let key: CacheKey
+            if let id, id != "0", !id.isEmpty, id.utf8.count <= 20,
+               id.utf8.allSatisfy({ (48...57).contains($0) }) {
+                key = .netEase(id)
+            } else if self.lookupVisible, !self.hiddenForTrack, let search = CatalogLyrics(nativeNetEase: song) {
+                key = .netEaseSearch(search)
+            } else {
                 self.healthProvider = .netEase
                 self.healthStage = .missingNativeID
                 self.finishLookup(nil, key: nil)
                 return
             }
-            let evidence = self.health?.active(at: self.now()) == true ? LookupEvidence() : nil
-            let response = await self.fetchNetEaseID(id, duration: song.duration, evidence: evidence)
+            if let saved = self.cachedCues(for: key), let entry = self.cache[key] {
+                self.request = nil
+                self.applyLookup(saved, expires: entry.expires, filtered: entry.filtered, knownUntimed: entry.knownUntimed)
+                return
+            }
+            let response: CatalogResult<[LyricCue]>
+            switch key {
+            case .netEase(let id):
+                response = await self.fetchNetEaseID(id, duration: song.duration, evidence: evidence)
+            case .netEaseSearch(let search):
+                response = await self.fetchNetEaseCatalog(search, evidence: evidence, nativeFallback: true)
+            case .catalog:
+                preconditionFailure("A native lookup cannot use the cross-provider cache")
+            }
             guard !Task.isCancelled, self.track == track, self.lookupRevision == revision else { return }
             self.healthProvider = .netEase
             self.healthStage = response.failureStage
             if case .found(let cues) = response {
-                self.finishLookup(cues, key: .netEase(id), knownUntimed: evidence?.explicitlyUntimed == true)
+                self.finishLookup(cues, key: key, filtered: evidence?.suspiciousMiss == true,
+                                  knownUntimed: evidence?.explicitlyUntimed == true)
             } else {
                 if case .paused(let end) = response { self.catalogPausedUntil[.netEase] = end }
                 self.finishLookup(nil, key: nil)
@@ -755,31 +776,32 @@ final class CompactLyrics: ObservableObject {
     }
 
     private func fetchNetEaseIDs(_ song: CatalogLyrics, includeArtist: Bool, limit: Int = 15,
-                                 evidence: LookupEvidence?) async -> CatalogResult<[Int]> {
+                                 evidence: LookupEvidence?, nativeFallback: Bool) async -> CatalogResult<[Int]> {
         guard let url = song.netEaseSearchURL(includeArtist: includeArtist, limit: limit) else { return .unavailable }
         return await catalogData(url).decode { data in
             guard let response = try? JSONDecoder().decode(CatalogLyrics.NetEaseSearch.self, from: data),
                   response.code == 200 else { return nil }
             let songs = response.result?.songs ?? []
-            let ids = song.bestNetEaseIDs(in: songs)
+            let ids = song.bestNetEaseIDs(in: songs, nativeFallback: nativeFallback)
             if ids.isEmpty, let evidence, song.hasPlausibleNetEaseCandidate(songs) { evidence.filteredProvider = .netEase }
             return ids
         }
     }
 
-    private func fetchNetEaseCatalog(_ song: CatalogLyrics, evidence: LookupEvidence?) async -> CatalogResult<[LyricCue]> {
-        var search = await fetchNetEaseIDs(song, includeArtist: true, evidence: evidence)
+    private func fetchNetEaseCatalog(_ song: CatalogLyrics, evidence: LookupEvidence?,
+                                    nativeFallback: Bool = false) async -> CatalogResult<[LyricCue]> {
+        var search = await fetchNetEaseIDs(song, includeArtist: true, evidence: evidence, nativeFallback: nativeFallback)
         // A combined query can omit the exact track from the result window. Broaden
         // discovery only when there were no matches and the edition can be checked.
         if case .found(let ids) = search, ids.isEmpty, !song.album.isEmpty, !Task.isCancelled {
             // A monitored retry after rejection can inspect more candidates using
             // the same search fields. Every returned candidate goes through the same matcher.
             let limit = evidence?.widenNetEaseSearch == true ? 30 : 15
-            search = await fetchNetEaseIDs(song, includeArtist: false, limit: limit, evidence: evidence)
+            search = await fetchNetEaseIDs(song, includeArtist: false, limit: limit, evidence: evidence, nativeFallback: nativeFallback)
         }
         guard case .found(let ids) = search else { return search.decode { _ in nil } }
         // Keep the request budget and never use the fallback to resolve ambiguity.
-        guard ids.count <= 2 else { evidence?.filteredProvider = .netEase; return .found([]) }
+        guard ids.count <= (nativeFallback ? 1 : 2) else { evidence?.filteredProvider = .netEase; return .found([]) }
 
         var best: [LyricCue] = []
         for id in ids {

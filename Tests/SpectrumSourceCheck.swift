@@ -38,6 +38,12 @@ import Foundation
         precondition(source(music, music, 111) == .application(music))
         precondition(source(nil, spotify, 222, previous: first) == .application(spotify))
         precondition(source(nil, nil, previous: .application(music), compatible: true) == .application(music))
+        let logic = "com.apple.logic10"
+        precondition(source(nil, logic, 101) == nil)
+        precondition(source(logic, helper, 102, previous: first, compatible: true) == nil)
+        precondition(source(nil, "com.apple.garageband10", 103) == nil)
+        precondition(source(nil, "com.apple.FinalCut", 104) == nil)
+        precondition(source(nil, "com.netease.163music", 105) == .application("com.netease.163music"))
         print("PASS exact helper PID, wrong attribution, late appearance, replacement and inherited regular player routes")
     }
 }

@@ -210,10 +210,34 @@ private final class FixtureDefaults: UserDefaults {
         precondition(service.progress.position(at: Date()) == 0 && service.duration == 0
                      && !service.lyrics.ready && !service.lyrics.hiddenForTrack)
         print("PASS B5/C1/C3/C4 real media frame: sparse pause, explicit zero, seek, blank interval, new track, offscreen text")
+        let excluded: [String: Any] = ["title": "Fixture project", "playing": true, "bundleIdentifier": "com.apple.logic10"]
+        let idle = MediaService()
+        idle.apply(excluded)
+        idle.apply(["title": "Fixture project", "playing": true])
+        precondition(!idle.available, "An excluded or unidentified project opened the player")
+
+        // The real playback service uses the process's liveness for session retention.
+        // Reuse the current fixture process identity and the stubbed spectrum.
+        let player = MediaService()
+        player.lyrics = CompactLyrics(progress: player.progress, network: network)
+        player.lyrics.setPresentation(width: 180, visible: true)
+        var accepted = metadata("Clock Fixture")
+        accepted["processIdentifier"] = ProcessInfo.processInfo.processIdentifier
+        accepted["playing"] = true
+        accepted["elapsedTimeMicros"] = 13_000_000
+        player.apply(accepted)
+        await waitFor("player has active lyrics") { player.lyrics.ready && !player.lyrics.line.text.isEmpty }
+        player.apply(excluded)
+        player.apply(["playing": false])
+        precondition(player.title == accepted["title"] as? String && player.playing && player.lyrics.ready)
+        player.apply(accepted)
+        precondition(player.playing && player.lyrics.ready)
+        print("PASS isolated Logic is ignored; an existing player's state and lyrics survive excluded events")
 
         var fakeNow = Date()
         let clock = PlaybackProgress()
         clock.update(elapsed: 13, timestamp: fakeNow, rate: 0, duration: 200, playing: false, available: true)
+        await checkNativeNetEaseFallback(progress: clock)
         func isolated(_ title: String, shown: Bool = true) -> CompactLyrics {
             let result = CompactLyrics(progress: clock, network: network, now: { fakeNow })
             result.setPresentation(width: 180, visible: shown, lookupVisible: shown)
@@ -465,6 +489,58 @@ private final class FixtureDefaults: UserDefaults {
         precondition(resolve("Invalid ID", album: "Album") == nil)
         precondition(resolve("Editions", album: "Original", dbURL: root.appendingPathComponent("missing.sqlite")) == nil)
         print("PASS B4 isolated SQLite invalid, missing, ambiguous and matched NetEase IDs")
+    }
+
+    @MainActor private static func checkNativeNetEaseFallback(progress: PlaybackProgress) async {
+        var searched: [String] = []
+        var fetched: [String] = []
+        let lyrics = CompactLyrics(progress: progress, resolveNativeID: { $0.track.providerTrackID }) { request in
+            let url = request.url!
+            precondition(url.host == "music.163.com")
+            let items = URLComponents(url: url, resolvingAgainstBaseURL: false)!.queryItems!
+            let body: [String: Any]
+            switch url.path {
+            case "/api/search/get/web":
+                let query = items.first { $0.name == "s" }!.value!
+                precondition(!query.contains("Fixture Album"), "Album must stay on device for a native search")
+                searched.append(query)
+                let ambiguous = query.hasPrefix("Ambiguous Fixture")
+                let title = ambiguous ? "Ambiguous Fixture" : "Native Fixture"
+                func candidate(_ id: Int, album: String = "Fixture Album", artist: String = "Fixture Artist",
+                               length: Int = 200024) -> [String: Any] {
+                    ["id": id, "name": title, "artists": [["name": artist]], "album": ["name": album], "duration": length]
+                }
+                let candidates = [candidate(3101), candidate(3103, album: "Other Album"),
+                                  candidate(3104, artist: "Other Artist"), candidate(3105, length: 200600)]
+                body = ["code": 200, "result": ["songs": ambiguous ? candidates + [candidate(3106)] : candidates]]
+            case "/api/song/lyric/v1":
+                let id = items.first { $0.name == "id" }!.value!
+                precondition(id == "3101" || id == "3102")
+                fetched.append(id)
+                body = ["code": 200, "lrc": ["lyric": DiagnosisLyrics.words]]
+            default:
+                preconditionFailure("Unexpected native fallback request")
+            }
+            return (try JSONSerialization.data(withJSONObject: body),
+                    HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+        func use(_ title: String, id: String? = nil) {
+            var frame = metadata(title)
+            frame["bundleIdentifier"] = ArtworkState.Track.netEaseSource
+            frame["uniqueIdentifier"] = id
+            lyrics.update(track: ArtworkState.Track(frame), duration: 200, metadata: frame)
+        }
+        lyrics.setPresentation(width: 180, visible: true)
+        use("Native Fixture")
+        await waitFor("native fallback displays verified timed lyrics") { lyrics.ready && !lyrics.line.text.isEmpty }
+        precondition(searched == ["Native Fixture Fixture Artist"] && fetched == ["3101"])
+        use("Ambiguous Fixture")
+        await waitFor("native fallback rejects conflicting IDs") { !lyrics.canHint }
+        precondition(!lyrics.ready && fetched == ["3101"])
+        use("Direct Fixture", id: "3102")
+        await waitFor("trusted native ID still uses the direct path") { lyrics.ready && !lyrics.line.text.isEmpty }
+        precondition(searched.count == 2 && fetched == ["3101", "3102"])
+        print("PASS NetEase missing native ID restores timed text from a unique same-edition match, rejects conflicts and keeps direct IDs")
     }
 
     @MainActor private static func waitFor(_ context: String, _ condition: () -> Bool) async {

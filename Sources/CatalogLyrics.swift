@@ -72,6 +72,14 @@ struct CatalogLyrics: Hashable {
         appleCatalogID = nil
     }
 
+    init?(nativeNetEase recording: ArtworkState.AlbumTrack) {
+        let track = recording.track
+        guard track.source == ArtworkState.Track.netEaseSource, (1...3600).contains(recording.duration),
+              [track.title, track.artist, track.album].allSatisfy({ $0.count <= 250 && !Self.normalized($0).isEmpty })
+        else { return nil }
+        self.init(title: track.title, artist: track.artist, album: track.album, duration: recording.duration)
+    }
+
     static func supports(track: ArtworkState.Track, metadata: [String: Any], continuing: Bool = false) -> Bool {
         let source = metadata["parentApplicationBundleIdentifier"] as? String
             ?? metadata["bundleIdentifier"] as? String
@@ -149,10 +157,16 @@ struct CatalogLyrics: Hashable {
         let result: Results?
     }
 
-    func bestNetEaseIDs(in songs: [NetEaseSearch.Results.Song]) -> [Int] {
+    func bestNetEaseIDs(in songs: [NetEaseSearch.Results.Song], nativeFallback: Bool = false) -> [Int] {
         var bestRank = -1
         var ids: [Int] = []
         for song in songs {
+            if nativeFallback {
+                // No verified provider ID. Require the same edition and a close
+                // recording length before the normal title and credit checks.
+                guard Self.normalized(song.album.name) == Self.normalized(album),
+                      abs(Double(song.duration) / 1000 - duration) <= 0.15 else { continue }
+            }
             guard song.id > 0, let rank = matchRank(title: song.name, artist: song.artists.map(\.name).joined(separator: ", "),
                                                     album: song.album.name, duration: Double(song.duration) / 1000) else { continue }
             if rank > bestRank {

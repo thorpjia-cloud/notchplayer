@@ -4,6 +4,16 @@ enum SpectrumSource: Equatable {
     case application(String)
     case reportedProcess(owner: String, bundle: String, pid: Int32?)
 
+    private static let excludedApplications: Set<String> = [
+        "com.apple.logic10",
+        "com.apple.garageband10",
+        "com.apple.FinalCut"
+    ]
+
+    static func excludes(parent: String?, bundle: String?) -> Bool {
+        [parent, bundle].compactMap { $0 }.contains { excludedApplications.contains($0) }
+    }
+
     var owner: String {
         switch self {
         case .application(let bundle), .reportedProcess(let bundle, _, _): return bundle
@@ -12,6 +22,7 @@ enum SpectrumSource: Equatable {
 
     static func resolve(parent: String?, bundle: String?, pid: Int32?, previous: SpectrumSource?,
                         compatible: Bool) -> SpectrumSource? {
+        guard !excludes(parent: parent, bundle: bundle) else { return nil }
         let parent = parent.flatMap { $0.isEmpty ? nil : $0 }
         let bundle = bundle.flatMap { $0.isEmpty ? nil : $0 }
         let pid = pid.flatMap { $0 > 0 ? $0 : nil }
