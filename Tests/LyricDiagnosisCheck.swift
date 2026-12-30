@@ -6,7 +6,8 @@ import SwiftUI
 // Substitute the two audio boundaries only. No sound capture or device observer
 // is started while the real MediaService reads the temporary Perl fixture.
 final class AudioSpectrum {
-    func update(source: SpectrumSource?, playing: Bool) {}
+    private(set) var source: SpectrumSource?
+    func update(source: SpectrumSource?, playing: Bool) { self.source = source }
     func stop() {}
 }
 final class OutputVolume {
@@ -218,7 +219,8 @@ private final class FixtureDefaults: UserDefaults {
 
         // The real playback service uses the process's liveness for session retention.
         // Reuse the current fixture process identity and the stubbed spectrum.
-        let player = MediaService()
+        let helperPID: Int32 = 107
+        let player = MediaService(bundleForProcess: { $0 == helperPID ? "com.openai.codex.helper" : nil })
         player.lyrics = CompactLyrics(progress: player.progress, network: network)
         player.lyrics.setPresentation(width: 180, visible: true)
         var accepted = metadata("Clock Fixture")
@@ -232,7 +234,69 @@ private final class FixtureDefaults: UserDefaults {
         precondition(player.title == accepted["title"] as? String && player.playing && player.lyrics.ready)
         player.apply(accepted)
         precondition(player.playing && player.lyrics.ready)
-        print("PASS isolated Logic is ignored; an existing player's state and lyrics survive excluded events")
+        let codex = "com.openai.codex"
+        let codexFrame: [String: Any] = ["title": "Fixture task", "playing": true, "bundleIdentifier": codex]
+        let codexHelper: [String: Any] = ["title": "Fixture task", "playing": true, "parentApplicationBundleIdentifier": codex]
+        let directHelper: [String: Any] = ["title": "Fixture task", "playing": true, "bundleIdentifier": "com.openai.codex.helper"]
+        let pidOnlyHelper: [String: Any] = ["title": "Fixture task", "playing": true, "processIdentifier": helperPID]
+        let musicSpectrum = player.spectrum.source
+        for blocked in [codexFrame, codexHelper, directHelper, pidOnlyHelper] {
+            let cold = MediaService(bundleForProcess: { $0 == helperPID ? "com.openai.codex.helper" : nil })
+            cold.apply(blocked)
+            cold.apply(["title": "Unattributed task", "playing": true])
+            precondition(!cold.available && !cold.sessionActive && !cold.canControlPlayback,
+                         "Codex and following anonymous frames must not start playback")
+            let previousArtwork = player.artworkGeneration
+            let previousPosition = player.progress.position()
+            let previousLine = player.lyrics.line
+            player.apply(blocked)
+            player.apply(["title": "Unattributed task", "playing": true, "elapsedTimeMicros": 0])
+            precondition(player.title == accepted["title"] as? String && player.playing && player.lyrics.ready && !player.canControlPlayback,
+                         "Codex must not replace an established player")
+            precondition(player.artworkGeneration == previousArtwork && player.progress.position() >= previousPosition
+                         && player.spectrum.source == musicSpectrum && player.lyrics.line == previousLine)
+            player.apply(accepted)
+            precondition(player.canControlPlayback)
+        }
+        for paused in [false, nil] as [Bool?] {
+            var foreign = metadata("Paused elsewhere")
+            foreign["bundleIdentifier"] = "com.spotify.client"
+            foreign["playing"] = paused
+            player.apply(foreign)
+            precondition(player.title == accepted["title"] as? String && player.playing && player.lyrics.ready && !player.canControlPlayback,
+                         "A paused or incomplete foreign frame must not replace a live session")
+        }
+        var pausedMusic = accepted
+        pausedMusic["playing"] = false
+        player.apply(pausedMusic)
+        precondition(player.canControlPlayback && !player.playing && player.sessionActive && player.lyrics.ready)
+        player.apply(accepted)
+        precondition(player.canControlPlayback && player.playing && player.sessionActive)
+
+        let safariPID = ProcessInfo.processInfo.processIdentifier
+        var safari: [String: Any] = ["title": "Browser track", "playing": true, "parentApplicationBundleIdentifier": "com.apple.Safari",
+                                   "bundleIdentifier": "com.apple.WebKit.GPU", "processIdentifier": safariPID]
+        player.apply(safari)
+        let browserSpectrum = SpectrumSource.reportedProcess(owner: "com.apple.Safari", bundle: "com.apple.WebKit.GPU", pid: safariPID)
+        precondition(player.title == "Browser track" && player.playing && player.canControlPlayback && player.spectrum.source == browserSpectrum)
+        safari.removeValue(forKey: "parentApplicationBundleIdentifier")
+        safari["playing"] = false
+        player.apply(safari)
+        precondition(!player.playing && player.canControlPlayback && player.spectrum.source == browserSpectrum)
+
+        player.apply(codexFrame)
+        player.reconnect()
+        precondition(!player.canControlPlayback, "Reconnecting must not release an outstanding control block")
+        player.stop()
+        player.apply(["title": "Anonymous after reconnect", "playing": true])
+        precondition(player.title == "Browser track" && !player.canControlPlayback)
+        var spotify = metadata("Spotify starts")
+        spotify["bundleIdentifier"] = "com.spotify.client"
+        spotify["playing"] = true
+        spotify["processIdentifier"] = safariPID
+        player.apply(spotify)
+        precondition(player.title == "Spotify starts" && player.playing && player.canControlPlayback)
+        print("PASS live source arbitration and command protection through Codex, stale frames, Safari helpers and reconnect")
 
         var fakeNow = Date()
         let clock = PlaybackProgress()

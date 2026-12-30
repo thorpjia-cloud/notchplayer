@@ -7,7 +7,9 @@ enum SpectrumSource: Equatable {
     private static let excludedApplications: Set<String> = [
         "com.apple.logic10",
         "com.apple.garageband10",
-        "com.apple.FinalCut"
+        "com.apple.FinalCut",
+        "com.openai.codex",
+        "com.openai.codex.helper"
     ]
 
     static func excludes(parent: String?, bundle: String?) -> Bool {

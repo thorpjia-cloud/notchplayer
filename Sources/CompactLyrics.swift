@@ -208,7 +208,7 @@ final class CompactLyrics: ObservableObject {
     private let resolveNativeID: @Sendable (ArtworkState.AlbumTrack) -> String?
     private let resolvePlaybackID: @Sendable ([Int], NetEasePlaybackCache.Playback) -> Int?
     private let now: () -> Date
-    private var health: LyricHealthMonitor?
+    private let health: LyricHealthMonitor
     private var track: Track?
     private var presentationTrack: ArtworkState.AlbumTrack?
     private var catalogIdentity: ArtworkState.Track?
@@ -290,7 +290,7 @@ final class CompactLyrics: ObservableObject {
         self.resolveNativeID = resolveNativeID
         self.resolvePlaybackID = resolvePlaybackID
         self.now = now
-        self.health = health
+        self.health = health ?? LyricHealthMonitor()
     }
 
     deinit {
@@ -450,11 +450,9 @@ final class CompactLyrics: ObservableObject {
             if netEasePlayback == nil { netEasePlayback = observedPlayback }
             refresh()
         }
-        if health != nil {
-            supportedHealthInput = candidate != nil
-                || (track.map { CatalogLyrics.supports(track: $0, metadata: metadata) } ?? false)
-            if supportedHealthInput && candidate == nil { healthStage = .incompleteMetadata }
-        }
+        supportedHealthInput = candidate != nil
+            || (track.map { CatalogLyrics.supports(track: $0, metadata: metadata) } ?? false)
+        if supportedHealthInput && candidate == nil { healthStage = .incompleteMetadata }
         if resetHidden { setTrackHidden(false) }
         if cues.isEmpty {
             retryNativeIDForConflict(allowOrdinaryCheck: metadata["title"] as? String == track?.title)
@@ -566,8 +564,7 @@ final class CompactLyrics: ObservableObject {
             else { id = await Task.detached(priority: .utility) { resolveNativeID(song) }.value }
             guard !Task.isCancelled, let self, self.track == track, self.lookupRevision == revision else { return }
             defer { self.scheduleNativeRetry() }
-            let evidence = LookupEvidence(widenNetEaseSearch:
-                widenNetEaseSearch && self.health?.active(at: self.now()) == true)
+            let evidence = LookupEvidence(widenNetEaseSearch: widenNetEaseSearch)
             if onlyVerifiedNativeID && (!self.visible || !self.lookupVisible || self.hiddenForTrack || !self.progress.isAdvancing) {
                 self.request = nil
                 return
@@ -703,7 +700,7 @@ final class CompactLyrics: ObservableObject {
         updateHint()
         nextLookup = empty ? entry.expires : .distantPast
         let phrases = width > 0 ? split(entry.cues) : []
-        if health?.active(at: now()) == true, !phrases.isEmpty {
+        if !phrases.isEmpty {
             healthTimeline = (lookupRevision, entry.cues, phrases)
         }
         setCues(phrases)
@@ -839,7 +836,7 @@ final class CompactLyrics: ObservableObject {
 
     @MainActor
     private func loadCatalog(_ song: CatalogLyrics, track: Track, key: CacheKey, revision: UUID, widenNetEaseSearch: Bool) async {
-        let evidence = health?.active(at: now()) == true ? LookupEvidence(widenNetEaseSearch: widenNetEaseSearch) : nil
+        let evidence = LookupEvidence(widenNetEaseSearch: widenNetEaseSearch)
         let allProviders = CatalogProvider.allCases
         var providers = allProviders
         var originalMisses = Set<CatalogProvider>()
@@ -911,11 +908,11 @@ final class CompactLyrics: ObservableObject {
         } else if originalMisses.count != allProviders.count {
             deferCatalogLookup()
         } else if appleID == nil {
-            healthProvider = evidence?.filteredProvider
-            finishLookup([], key: key, filtered: evidence?.suspiciousMiss == true, knownUntimed: evidence?.explicitlyUntimed == true)
+            healthProvider = evidence.filteredProvider
+            finishLookup([], key: key, filtered: evidence.suspiciousMiss, knownUntimed: evidence.explicitlyUntimed)
         } else if case .found(let alternate) = localized, alternate == nil || alternateMisses.count == allProviders.count {
-            healthProvider = evidence?.filteredProvider
-            finishLookup([], key: key, filtered: evidence?.suspiciousMiss == true, knownUntimed: evidence?.explicitlyUntimed == true)
+            healthProvider = evidence.filteredProvider
+            finishLookup([], key: key, filtered: evidence.suspiciousMiss, knownUntimed: evidence.explicitlyUntimed)
         } else {
             // An incomplete metadata or provider lookup is not a confirmed absence.
             deferCatalogLookup(until: appleCatalogPausedUntil)
@@ -1042,7 +1039,7 @@ final class CompactLyrics: ObservableObject {
         // discovery only when there were no matches and the edition can be checked.
         if case .found(let ids) = search, ids.isEmpty, !song.album.isEmpty, !Task.isCancelled {
             if nativeFallback && (!lookupVisible || hiddenForTrack) { return .deferred }
-            // A monitored retry after rejection can inspect more candidates using
+            // A retry after rejection can inspect more candidates using
             // the same search fields. Every returned candidate goes through the same matcher.
             let limit = evidence?.widenNetEaseSearch == true ? 30 : 15
             search = await fetchNetEaseIDs(song, includeArtist: false, limit: limit, evidence: evidence, nativeFallback: nativeFallback)
@@ -1227,23 +1224,16 @@ final class CompactLyrics: ObservableObject {
     }
 
     private func checkHealth() {
-        guard let health, !checkingHealth else { return }
+        guard !checkingHealth else { return }
         checkingHealth = true
         let instant = now()
         let position = progress.position(at: instant)
         let hasPlayback = width > 0 && visible && lookupVisible && !hiddenForTrack && supportedHealthInput
             && progress.isAdvancing && (progress.duration == 0 || position < progress.duration)
-        if healthRetry && (!hasPlayback || !health.active(at: instant)) {
+        if healthRetry && !hasPlayback {
             request?.cancel()
             request = nil
             nextLookup = max(nextLookup, instant.addingTimeInterval(30))
-        }
-        if instant >= health.trial.end {
-            self.health = nil
-            healthTimeline = nil
-            checkingHealth = false
-            scheduleHealth(at: nil)
-            return
         }
         let reference = healthTimeline?.revision == lookupRevision ? healthTimeline : nil
         let expectedTimeline = hasPlayback ? (cues.isEmpty ? reference?.phrases ?? [] : cues) : []
@@ -1305,9 +1295,7 @@ final class CompactLyrics: ObservableObject {
             }
         }
         checkingHealth = false
-        let wake = hasPlayback && health.active(at: instant)
-            ? min(decision.wake ?? health.trial.end, health.trial.end) : decision.wake
-        scheduleHealth(at: decision.recovery == nil ? wake : instant.addingTimeInterval(0.03))
+        scheduleHealth(at: decision.recovery == nil ? decision.wake : instant.addingTimeInterval(0.03))
     }
 
     private func scheduleHealth(at next: Date?) {

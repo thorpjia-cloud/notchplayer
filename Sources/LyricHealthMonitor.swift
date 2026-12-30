@@ -53,8 +53,7 @@ final class LyricHealthMonitor {
         var attempted: Date?
     }
 
-    let trial: DateInterval
-    private let journal: LyricHealthJournal
+    private let journal: LyricHealthJournal?
     private var currentTrack: UUID?
     private var start: (time: Date, position: TimeInterval)?
     private var lastEligible: Date?
@@ -77,24 +76,21 @@ final class LyricHealthMonitor {
         let directory = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Logs/notchplayer", isDirectory: true)
         let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
-        return LyricHealthMonitor(trial: trial, journal: LyricHealthJournal(directory: directory, version: version, trial: trial))
+        return LyricHealthMonitor(journal: LyricHealthJournal(directory: directory, version: version, trial: trial))
     }
 
-    init(trial: DateInterval, journal: LyricHealthJournal, lookupGrace: TimeInterval = 30, lineGrace: TimeInterval = 0.45) {
-        self.trial = trial
+    init(journal: LyricHealthJournal? = nil, lookupGrace: TimeInterval = 30, lineGrace: TimeInterval = 0.45) {
         self.journal = journal
         self.lookupGrace = lookupGrace
         self.lineGrace = lineGrace
     }
 
-    func active(at date: Date) -> Bool { date >= trial.start && date < trial.end }
-
     func evaluate(_ sample: Sample, at now: Date) -> Decision {
-        guard active(at: now) else {
-            return Decision(wake: now < trial.start && sample.eligible ? trial.start : nil)
+        let recorder = journal.flatMap { $0.active(at: now) ? $0 : nil }
+        if let recorder {
+            if sample.eligible { lastEligible = now }
+            recorder.status(at: now, eligible: sample.eligible, lastEligible: lastEligible)
         }
-        if sample.eligible { lastEligible = now }
-        journal.status(at: now, eligible: sample.eligible, lastEligible: lastEligible)
 
         if currentTrack != sample.track || !sample.eligible {
             if let episode { record("interrupted", episode, sample, now, track: currentTrack) }
@@ -122,11 +118,11 @@ final class LyricHealthMonitor {
         let lookupDeadline = start?.time.addingTimeInterval(lookupGrace)
         let lossDeadline = lostSince?.addingTimeInterval(1)
 
-        var wake = LyricHealthJournal.nextActivityDay(after: now)
+        var wake = recorder?.nextActivityCheck(after: now)
         if let nextCueCheck = sample.nextCueCheck { wake = min(wake ?? nextCueCheck, nextCueCheck) }
         if let lineDeadline, lineDeadline > now { wake = min(wake ?? lineDeadline, lineDeadline) }
         if let lossDeadline, lossDeadline > now { wake = min(wake ?? lossDeadline, lossDeadline) }
-        let unknownEmpty = sample.lookup == .unverifiedEmpty && !countedUnknown
+        let unknownEmpty = recorder != nil && sample.lookup == .unverifiedEmpty && !countedUnknown
         let needsLookup = !sample.ready && !sample.hasReference
             && sample.lookup != .noMatch && sample.lookup != .unverifiedEmpty
         if needsLookup || unknownEmpty, let lookupDeadline, lookupDeadline > now {
@@ -134,7 +130,7 @@ final class LyricHealthMonitor {
         }
         if unknownEmpty, let start, let lookupDeadline, lookupDeadline <= now, sample.position > start.position + 0.25 {
             countedUnknown = true
-            journal.status(at: now, eligible: true, lastEligible: lastEligible, countUnknownEmpty: true)
+            recorder?.status(at: now, eligible: true, lastEligible: lastEligible, countUnknownEmpty: true)
         }
 
         if let pending = episode {
@@ -206,6 +202,7 @@ final class LyricHealthMonitor {
 
     private func record(_ event: String, _ episode: Episode, _ sample: Sample, _ date: Date, track: UUID? = nil,
                         action: Recovery? = nil) {
+        guard let journal, journal.active(at: date) else { return }
         journal.event(.init(time: date, version: journal.version, event: event, trackID: track ?? sample.track,
                             episodeID: episode.id, reason: episode.reason, lookup: sample.lookup, ready: sample.ready,
                             expectsText: sample.expectsText, showingText: sample.showingText, action: action,
@@ -262,8 +259,11 @@ final class LyricHealthJournal {
         return calendar
     }()
 
-    static func nextActivityDay(after date: Date) -> Date? {
-        shanghai.dateInterval(of: .day, for: date)?.end
+    func active(at date: Date) -> Bool { date >= trial.start && date < trial.end }
+
+    func nextActivityCheck(after date: Date) -> Date? {
+        guard let midnight = Self.shanghai.dateInterval(of: .day, for: date)?.end, active(at: midnight) else { return nil }
+        return midnight
     }
 
     init(directory: URL, version: String, trial: DateInterval, limit: Int = 64 * 1024, now: @escaping () -> Date = Date.init) {
@@ -275,6 +275,7 @@ final class LyricHealthJournal {
     }
 
     func status(at date: Date, eligible: Bool, lastEligible: Date?, countUnknownEmpty: Bool = false) {
+        guard active(at: date) else { return }
         if !countUnknownEmpty, let lastStatus, lastStatus.eligible == eligible, date.timeIntervalSince(lastStatus.date) < 15 * 60,
            Self.shanghai.isDate(date, inSameDayAs: lastStatus.date) { return }
         lastStatus = (date, eligible)
@@ -313,10 +314,9 @@ final class LyricHealthJournal {
     }
 
     private func enqueue(_ date: Date, write: @escaping (JSONEncoder) throws -> Void) {
-        guard date >= trial.start, date < trial.end else { return }
+        guard active(at: date) else { return }
         queue.async { [self] in
-            let instant = now()
-            guard instant >= trial.start, instant < trial.end else { return }
+            guard active(at: now()) else { return }
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             do {

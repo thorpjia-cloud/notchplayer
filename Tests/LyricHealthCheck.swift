@@ -10,6 +10,7 @@ private final class FixtureClock {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         try stateAndJournal(directory.appendingPathComponent("state"))
+        try await recoveryOutsideRecordingWindow(directory.appendingPathComponent("recording-window"))
         try await recoveryWithoutMediaEvents(directory.appendingPathComponent("pipeline"))
         try await retryNetEaseWithWiderSearch(directory.appendingPathComponent("wider-search"))
         try await retryNativeConflictOnPlayback(directory.appendingPathComponent("native-conflict"))
@@ -27,7 +28,7 @@ private final class FixtureClock {
         let trial = DateInterval(start: start, duration: 100_000)
         let clock = FixtureClock(start.addingTimeInterval(4))
         let journal = LyricHealthJournal(directory: directory, version: "fixture", trial: trial, now: { clock.now })
-        let monitor = LyricHealthMonitor(trial: trial, journal: journal)
+        let monitor = LyricHealthMonitor(journal: journal)
         let id = UUID()
 
         func step(_ seconds: TimeInterval, track: UUID = id, eligible: Bool = true,
@@ -42,7 +43,7 @@ private final class FixtureClock {
                                           recoveryAllowedAt: start.addingTimeInterval(allowed)), at: clock.now)
         }
 
-        precondition(step(-1).recovery == nil)
+        precondition(step(-1, eligible: false).recovery == nil)
         precondition(step(1).wake == start.addingTimeInterval(31))
         precondition(step(30).recovery == nil)
         let limited = step(31, allowed: 60)
@@ -147,7 +148,7 @@ private final class FixtureClock {
         let now = Date()
         let trial = DateInterval(start: now.addingTimeInterval(-60), duration: 120)
         let journal = LyricHealthJournal(directory: directory, version: "fixture", trial: trial)
-        let health = LyricHealthMonitor(trial: trial, journal: journal, lookupGrace: 0.20)
+        let health = LyricHealthMonitor(journal: journal, lookupGrace: 0.20)
         let progress = PlaybackProgress()
         progress.update(elapsed: 12, timestamp: now, rate: 2, duration: 100, playing: true, available: true)
         let transport = HealthFixture()
@@ -177,6 +178,55 @@ private final class FixtureClock {
         lyrics.setPresentation(width: 180, visible: false)
     }
 
+    @MainActor private static func recoveryOutsideRecordingWindow(_ directory: URL) async throws {
+        for recording in ["none", "before", "expired", "crossing"] {
+            let start = Date().addingTimeInterval(-29)
+            let clock = FixtureClock(start)
+            let progress = PlaybackProgress()
+            progress.update(elapsed: 0, timestamp: start, rate: 1, duration: 100, playing: true, available: true)
+            let trial: DateInterval
+            switch recording {
+            case "before": trial = DateInterval(start: start.addingTimeInterval(60), duration: 120)
+            case "expired": trial = DateInterval(start: start.addingTimeInterval(-120), duration: 60)
+            default: trial = DateInterval(start: start.addingTimeInterval(-60), duration: 92)
+            }
+            let destination = directory.appendingPathComponent(recording)
+            let journal = LyricHealthJournal(directory: destination, version: "fixture", trial: trial, now: { clock.now })
+            let health = recording == "none" ? nil : LyricHealthMonitor(journal: journal)
+            let transport = HealthFixture()
+            transport.holdRecovery = recording == "crossing"
+            let lyrics = CompactLyrics(progress: progress, now: { clock.now }, health: health, requestData: transport.request)
+            let spotify = recording == "expired" || recording == "none"
+            let metadata: [String: Any] = ["title": "Synthetic Playback", "artist": "Fixture Artist", "album": "Fixture Album",
+                                            "bundleIdentifier": spotify ? "com.spotify.client" : "com.apple.Music",
+                                            "mediaType": "MRMediaRemoteMediaTypeMusic"]
+            lyrics.setPresentation(width: 180, visible: true)
+            lyrics.update(track: ArtworkState.Track(metadata), duration: 100, metadata: metadata)
+            await waitFor("\(recording): initial rejected lookup") { transport.lineRequests == 1 && !lyrics.canHint }
+            clock.now = start.addingTimeInterval(31)
+            let status = destination.appendingPathComponent("lyrics-monitor-status.json")
+            let eventLog = destination.appendingPathComponent("lyrics-monitor.jsonl")
+            if recording == "crossing" {
+                await waitFor("recovery request starts within the trial") { transport.pendingRecovery != nil }
+                journal.flush()
+                let before = try [Data(contentsOf: status), Data(contentsOf: eventLog)]
+                clock.now = start.addingTimeInterval(33)
+                lyrics.setPresentation(width: 180, visible: true)
+                transport.releaseRecovery()
+                await waitFor("trial ending must not cancel an in-flight recovery") { lyrics.ready && !lyrics.line.text.isEmpty }
+                journal.flush()
+                precondition(try! [Data(contentsOf: status), Data(contentsOf: eventLog)] == before)
+            } else {
+                await waitFor("\(recording): recovery needs no recorder or new media snapshot") { lyrics.ready && !lyrics.line.text.isEmpty }
+                journal.flush()
+                precondition(!FileManager.default.fileExists(atPath: destination.path))
+            }
+            precondition(transport.lineRequests == 2)
+            lyrics.setPresentation(width: 0, visible: false)
+        }
+        print("PASS automatic Apple Music and Spotify recovery without a recorder and across the recording cutoff")
+    }
+
     @MainActor private static func catalogExclusionsAndRateLimit(_ directory: URL) async throws {
         let metadata: [String: Any] = ["title": "Synthetic Playback", "artist": "Fixture Artist", "album": "Fixture Album",
                                         "bundleIdentifier": "com.apple.Music", "mediaType": "MRMediaRemoteMediaTypeMusic"]
@@ -185,7 +235,7 @@ private final class FixtureClock {
             let trial = DateInterval(start: instant.addingTimeInterval(-60), duration: 120)
             let destination = directory.appendingPathComponent(mode.rawValue)
             let journal = LyricHealthJournal(directory: destination, version: "fixture", trial: trial)
-            let health = LyricHealthMonitor(trial: trial, journal: journal, lookupGrace: 0.16)
+            let health = LyricHealthMonitor(journal: journal, lookupGrace: 0.16)
             let progress = PlaybackProgress()
             progress.update(elapsed: 12, timestamp: instant, rate: 4, duration: 100, playing: true, available: true)
             let transport = HealthFixture(mode: mode)
@@ -222,7 +272,7 @@ private final class FixtureClock {
             let destination = directory.appendingPathComponent(mode.rawValue)
             let clock = FixtureClock(instant)
             let journal = LyricHealthJournal(directory: destination, version: "fixture", trial: trial, now: { clock.now })
-            let health = LyricHealthMonitor(trial: trial, journal: journal)
+            let health = LyricHealthMonitor(journal: journal)
             let progress = PlaybackProgress()
             progress.update(elapsed: 0, timestamp: instant, rate: 1, duration: 100, playing: true, available: true)
             let transport = HealthFixture(mode: mode)
@@ -258,7 +308,7 @@ private final class FixtureClock {
             let progress = PlaybackProgress()
             let trial = DateInterval(start: instant.addingTimeInterval(-60), duration: 1800)
             let journal = LyricHealthJournal(directory: directory, version: "fixture", trial: trial, now: { clock.now })
-            let monitor = monitored ? LyricHealthMonitor(trial: trial, journal: journal) : nil
+            let monitor = monitored ? LyricHealthMonitor(journal: journal) : nil
             let transport = NativeConflictTransport()
             let oracle = NativeIDFixture()
             let lyrics = CompactLyrics(progress: progress, now: { clock.now }, health: monitor,
@@ -370,7 +420,7 @@ private final class FixtureClock {
             progress.update(elapsed: 16, timestamp: start, rate: 1, duration: 100, playing: true, available: true)
             let trial = DateInterval(start: start.addingTimeInterval(-60), duration: 1800)
             let journal = LyricHealthJournal(directory: directory, version: "fixture", trial: trial, now: { clock.now })
-            let monitor = monitored ? LyricHealthMonitor(trial: trial, journal: journal) : nil
+            let monitor = monitored ? LyricHealthMonitor(journal: journal) : nil
             let transport = NativeConflictTransport()
             let oracle = NativeIDFixture()
             let lyrics = CompactLyrics(progress: progress, now: { clock.now }, health: monitor,
@@ -683,8 +733,16 @@ private final class NativeIDFixture: @unchecked Sendable {
     private(set) var netEaseQueries: [String] = []
     private(set) var netEaseLyricsRequests = 0
     private(set) var netEaseLimits: [Int] = []
+    var holdRecovery = false
+    private(set) var pendingRecovery: CheckedContinuation<Void, Never>?
 
     init(mode: Mode = .recover) { self.mode = mode }
+
+    func releaseRecovery() {
+        let pending = pendingRecovery
+        pendingRecovery = nil
+        pending?.resume()
+    }
 
     func request(_ request: URLRequest) async throws -> (Data, URLResponse) {
         let url = request.url!
@@ -694,6 +752,7 @@ private final class NativeIDFixture: @unchecked Sendable {
         switch (url.host, url.path) {
         case ("lrclib.net", "/api/search"):
             lineRequests += 1
+            if holdRecovery && lineRequests == 2 { await withCheckedContinuation { pendingRecovery = $0 } }
             if mode == .empty || mode == .netEaseWiderSearch || mode == .netEaseWrongEdition {
                 body = []
             } else {

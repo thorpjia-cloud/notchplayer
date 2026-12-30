@@ -43,6 +43,10 @@ import Foundation
         precondition(source(logic, helper, 102, previous: first, compatible: true) == nil)
         precondition(source(nil, "com.apple.garageband10", 103) == nil)
         precondition(source(nil, "com.apple.FinalCut", 104) == nil)
+        precondition(source(nil, "com.openai.codex", 106) == nil)
+        precondition(source("com.openai.codex", nil, 107, previous: first, compatible: true) == nil)
+        precondition(source(nil, "com.openai.codex.helper", 108) == nil)
+        precondition(source(nil, "com.openai.codex.other", 109) == .application("com.openai.codex.other"))
         precondition(source(nil, "com.netease.163music", 105) == .application("com.netease.163music"))
         print("PASS exact helper PID, wrong attribution, late appearance, replacement and inherited regular player routes")
     }

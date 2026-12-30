@@ -13,10 +13,15 @@ final class MediaService: ObservableObject {
     @Published var artwork: NSImage?
     @Published private(set) var artworkColors = ArtworkPalette.fallback
     private let highResolutionArtwork: HighResolutionArtwork
+    private let bundleForProcess: (Int32) -> String?
     private var highResolutionTrack: ArtworkState.Track?
     private var highResolutionDuration: Double = 0
     private var hasHighResolution = false
-    init(highResolutionArtwork: HighResolutionArtwork = HighResolutionArtwork()) { self.highResolutionArtwork = highResolutionArtwork }
+    init(highResolutionArtwork: HighResolutionArtwork = HighResolutionArtwork(),
+         bundleForProcess: @escaping (Int32) -> String? = { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }) {
+        self.highResolutionArtwork = highResolutionArtwork
+        self.bundleForProcess = bundleForProcess
+    }
     private var artworkToken: String?
     private var artworkState = ArtworkState()
     var artworkGeneration: UUID { artworkState.generation }
@@ -39,8 +44,10 @@ final class MediaService: ObservableObject {
     @Published var duration: Double = 0
     @Published var error: String?
     private var bundleID = "com.apple.Music"
+    private var playbackOwner: String?
     private var spectrumSource: SpectrumSource?
-    private var excludedNowPlaying = false
+    private var playbackCommandsBlocked = false
+    var canControlPlayback: Bool { available && !playbackCommandsBlocked }
     private var elapsed: Double = 0
     private var timestamp = Date()
     private var rate: Double = 1
@@ -132,7 +139,6 @@ final class MediaService: ObservableObject {
         lyrics.update(track: nil)
         journal.mark("listener_stop")
         stopped = true
-        excludedNowPlaying = false
         connectionID = UUID()
         resetArtwork()
         if let terminationObserver { NSWorkspace.shared.notificationCenter.removeObserver(terminationObserver) }
@@ -153,30 +159,51 @@ final class MediaService: ObservableObject {
         process.arguments = [script.path, framework.path] + arguments
         return process
     }
-    func apply(_ value: [String: Any]) {
-        let parent = value["parentApplicationBundleIdentifier"] as? String
-        let bundle = value["bundleIdentifier"] as? String
-        let identifiedBundle = bundle.flatMap { $0.isEmpty ? nil : $0 }
-            ?? (value["processIdentifier"] as? NSNumber).flatMap { Int32(exactly: $0.int64Value) }
-                .flatMap { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }
+    func apply(_ frame: [String: Any]) {
+        let parent = (frame["parentApplicationBundleIdentifier"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let bundle = (frame["bundleIdentifier"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let pid = (frame["processIdentifier"] as? NSNumber).flatMap { Int32(exactly: $0.int64Value) }.flatMap { $0 > 0 ? $0 : nil }
+        let identifiedBundle = bundle ?? pid.flatMap(bundleForProcess).flatMap { $0.isEmpty ? nil : $0 }
+        // The same browser helper may omit its parent after a complete frame.
+        let knownHelper: (owner: String, bundle: String)?
+        if let pid, case .reportedProcess(let owner, let child, let helperPID) = spectrumSource,
+           (parent == nil || parent == owner), pid == helperPID, identifiedBundle == nil || identifiedBundle == child {
+            knownHelper = (owner, child)
+        } else { knownHelper = nil }
+        let owner = parent ?? knownHelper?.owner ?? bundle
+            ?? (pid != nil && pid == session.processID ? playbackOwner ?? identifiedBundle : identifiedBundle)
+        let title = (frame["title"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let startsPlayback = owner != nil && title != nil && frame["playing"] as? Bool == true
         if let processID = session.processID,
            NSRunningApplication(processIdentifier: processID)?.isTerminated != false {
             journal.mark("player_process_gone")
             session.processDidExit(processID)
             assign(\.sessionActive, false)
         }
-        if SpectrumSource.excludes(parent: parent, bundle: identifiedBundle) {
-            excludedNowPlaying = true
-        } else if identifiedBundle != nil || parent?.isEmpty == false {
-            excludedNowPlaying = false
-        }
-        if excludedNowPlaying {
-            // Keep the last live player. System transport commands would go to
-            // the excluded app until macOS reports a supported source again.
+        let currentSource = owner != nil && owner == playbackOwner && available
+        let foreignSnapshot = session.isActive && (owner != nil || pid != nil) && !currentSource
+        if SpectrumSource.excludes(parent: parent, bundle: identifiedBundle) || (foreignSnapshot && !startsPlayback) {
+            playbackCommandsBlocked = true
             if !session.isActive && available { clearPlayback() }
             return
         }
-        guard let title = value["title"] as? String, !title.isEmpty else {
+        if playbackCommandsBlocked {
+            // Commands target the system's current source, not the retained panel.
+            // Only a confirmed report can release the block, including after reconnect.
+            guard currentSource || startsPlayback else {
+                if !session.isActive && available { clearPlayback() }
+                return
+            }
+            playbackCommandsBlocked = false
+        }
+        var value = frame
+        if let knownHelper {
+            value["parentApplicationBundleIdentifier"] = knownHelper.owner
+            value["bundleIdentifier"] = knownHelper.bundle
+        } else if parent == nil && bundle == nil, let owner {
+            value["bundleIdentifier"] = owner
+        }
+        guard let title else {
             // A metadata gap is not a stopped player; keep its controls and timeline usable.
             if !session.isActive { clearPlayback() }
             else {
@@ -202,9 +229,8 @@ final class MediaService: ObservableObject {
         assign(\.playing, value["playing"] as? Bool ?? (sameTimeline && playing))
         assign(\.available, true); assign(\.error, nil)
         let previousBundleID = bundleID
-        bundleID = value["parentApplicationBundleIdentifier"] as? String
-            ?? value["bundleIdentifier"] as? String
-            ?? (sameTimeline ? previousBundleID : "com.apple.Music")
+        playbackOwner = owner ?? (sameTimeline ? playbackOwner : nil)
+        bundleID = playbackOwner ?? "com.apple.Music"
         updateSpectrum(from: value, compatible: sameTimeline, hasTrack: true, playing: playing)
         if bundleID != previousBundleID || source == "系统正在播放" {
             if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
@@ -234,7 +260,7 @@ final class MediaService: ObservableObject {
         progress.update(elapsed: elapsed, timestamp: timestamp, rate: rate, duration: duration, playing: playing, available: available)
         lyrics.update(track: artworkState.track, duration: duration, metadata: value)
         let application = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
-            ?? (value["processIdentifier"] as? NSNumber).flatMap { NSRunningApplication(processIdentifier: $0.int32Value) }
+            ?? pid.flatMap { NSRunningApplication(processIdentifier: $0) }
         session.observe(processID: application?.processIdentifier, hasTrack: true, playing: playing)
         assign(\.sessionActive, session.isActive)
     }
@@ -249,6 +275,7 @@ final class MediaService: ObservableObject {
     }
 
     private func clearPlayback() {
+        playbackOwner = nil
         lyrics.update(track: nil)
         assign(\.playing, false); assign(\.available, false)
         assign(\.title, "还没有正在播放的音乐"); assign(\.artist, "在你喜欢的播放器中播放一首歌")
@@ -463,7 +490,7 @@ final class MediaService: ObservableObject {
         if self[keyPath: keyPath] != value { self[keyPath: keyPath] = value }
     }
     private func command(_ args: [String]) {
-        guard available, !excludedNowPlaying else { return }
+        guard canControlPlayback else { return }
         let process = makeProcess(args)
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
