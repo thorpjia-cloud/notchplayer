@@ -126,11 +126,14 @@ enum SystemAudioOutput {
 
 // Keep the device icon at the left while the title yields room to the volume slider.
 private final class OutputButtonCell: NSButtonCell {
-    var titleOpacity: CGFloat = 1
+    var volumeExpansion: CGFloat = 0
+    var menuPresented = false
+    private var pressed: Bool { isHighlighted || menuPresented }
 
     private func contentRects(_ bounds: NSRect) -> (image: NSRect, title: NSRect) {
         let icon: CGFloat = 13
-        let x = bounds.minX + 12
+        let compactInset = (AudioOutputStripGeometry.compactDeviceWidth - icon) / 2
+        let x = bounds.minX + 12 + volumeExpansion * (compactInset - 12)
         let titleX = x + icon + 7
         let font = self.font ?? .systemFont(ofSize: 10, weight: .medium)
         let textHeight = ceil((title as NSString).size(withAttributes: [.font: font]).height)
@@ -143,9 +146,22 @@ private final class OutputButtonCell: NSButtonCell {
     override func titleRect(forBounds rect: NSRect) -> NSRect { contentRects(rect).title }
 
     override func drawInterior(withFrame frame: NSRect, in view: NSView) {
-        let rects = contentRects(frame)
-        let tint = (view as? NSButton)?.contentTintColor ?? .labelColor
-        let opacity: CGFloat = isHighlighted ? 0.55 : 1
+        let isDark = view.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let graphite = isDark ? (pressed ? (27, 29, 31) : (35, 37, 39))
+                              : (pressed ? (46, 48, 51) : (54, 56, 59))
+        let tint = NSColor(white: 0.97, alpha: 1)
+        let fill = NSColor(srgbRed: CGFloat(graphite.0) / 255, green: CGFloat(graphite.1) / 255,
+                           blue: CGFloat(graphite.2) / 255, alpha: 1)
+        if let context = NSGraphicsContext.current?.cgContext {
+            let outline = ResolvedContinuousCorner(radius: NotchCorners.contentRadius)
+            context.saveGState()
+            context.setFillColor(fill.cgColor)
+            context.addPath(outline.path(in: frame).cgPath)
+            context.fillPath()
+            context.restoreGState()
+        }
+        let inset = pressed ? (view.isFlipped ? 0.5 : -0.5) : 0
+        let rects = contentRects(frame.offsetBy(dx: 0, dy: inset))
         if let image {
             let symbol = image.withSymbolConfiguration(.init(paletteColors: [tint])) ?? image
             let scale = min(rects.image.width / symbol.size.width, rects.image.height / symbol.size.height)
@@ -153,14 +169,15 @@ private final class OutputButtonCell: NSButtonCell {
             let imageRect = NSRect(x: rects.image.midX - size.width / 2,
                                    y: rects.image.midY - size.height / 2, width: size.width, height: size.height)
             symbol.draw(in: imageRect, from: .zero, operation: .sourceOver,
-                        fraction: opacity, respectFlipped: true, hints: nil)
+                        fraction: 1, respectFlipped: true, hints: nil)
         }
+        let titleOpacity = max(0, 1 - 2 * volumeExpansion)
         guard titleOpacity > 0, rects.title.width > 0 else { return }
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = .byTruncatingTail
         (title as NSString).draw(in: rects.title, withAttributes: [
             .font: font ?? .systemFont(ofSize: 10, weight: .medium),
-            .foregroundColor: tint.withAlphaComponent(tint.alphaComponent * opacity * titleOpacity),
+            .foregroundColor: tint.withAlphaComponent(titleOpacity),
             .paragraphStyle: paragraph
         ])
     }
@@ -174,25 +191,53 @@ private final class OutputButton: NSButton {
 }
 
 struct AudioOutputStripGeometry {
+    static let compactDeviceWidth: CGFloat = 36
+
     let device: CGRect
-    let divider: CGRect
     let speaker: CGRect
     let slider: CGRect
     let volumeRegion: CGRect
 
     init(bounds: CGRect, progress: CGFloat) {
         let normalWidth = floor(bounds.width * 0.49)
-        let deviceWidth = normalWidth + (36 - normalWidth) * progress
-        let dividerX = bounds.minX + deviceWidth
-        let speakerX = dividerX + 9
+        let deviceWidth = normalWidth + (Self.compactDeviceWidth - normalWidth) * progress
+        let deviceEndX = bounds.minX + deviceWidth
+        let speakerX = deviceEndX + 9
         let sliderX = speakerX + 14 + 5
         device = CGRect(x: bounds.minX, y: bounds.minY, width: deviceWidth, height: bounds.height)
-        divider = CGRect(x: dividerX, y: bounds.midY - 9, width: 1, height: 18)
         speaker = CGRect(x: speakerX, y: bounds.midY - 7, width: 14, height: 14)
         slider = CGRect(x: sliderX, y: bounds.midY - 10,
                         width: max(0, bounds.maxX - 10 - sliderX), height: 20)
-        volumeRegion = CGRect(x: dividerX + 1, y: bounds.minY,
-                              width: max(0, bounds.maxX - dividerX - 1), height: bounds.height)
+        volumeRegion = CGRect(x: deviceEndX + 1, y: bounds.minY,
+                              width: max(0, bounds.maxX - deviceEndX - 1), height: bounds.height)
+    }
+}
+
+private final class VolumeTrackCell: NSSliderCell {
+    override func drawBar(inside rect: NSRect, flipped: Bool) {
+        guard let view = controlView, let context = NSGraphicsContext.current?.cgContext else {
+            super.drawBar(inside: rect, flipped: flipped)
+            return
+        }
+        let height = min(3, rect.height)
+        let track = CGRect(x: rect.minX, y: rect.midY - height / 2, width: rect.width, height: height)
+        let path = CGPath(roundedRect: track, cornerWidth: height / 2, cornerHeight: height / 2, transform: nil)
+        let isDark = view.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let knobX = min(track.maxX, max(track.minX, knobRect(flipped: flipped).midX))
+        let rightToLeft = view.userInterfaceLayoutDirection == .rightToLeft
+        let fillRange = rightToLeft ? knobX..<track.maxX : track.minX..<knobX
+
+        context.saveGState()
+        context.addPath(path)
+        context.clip()
+        context.setFillColor(NSColor(white: isDark ? 1 : 0, alpha: isDark ? 0.20 : 0.16).cgColor)
+        context.fill(track)
+        if isEnabled {
+            context.setFillColor(NSColor(white: isDark ? 0.72 : 0.36, alpha: 1).cgColor)
+            context.fill(CGRect(x: fillRange.lowerBound, y: track.minY,
+                                width: fillRange.upperBound - fillRange.lowerBound, height: track.height))
+        }
+        context.restoreGState()
     }
 }
 
@@ -210,7 +255,6 @@ private final class TrackingVolumeSlider: NSSlider {
 
 final class AudioOutputStripView: NSView {
     let deviceButton: NSButton
-    private let divider = NSBox()
     private let speaker = NSImageView()
     private let slider = TrackingVolumeSlider()
     private let buttonCell = OutputButtonCell(imageCell: nil)
@@ -234,18 +278,15 @@ final class AudioOutputStripView: NSView {
         deviceButton.bezelStyle = .inline
         deviceButton.imagePosition = .imageLeading
         deviceButton.image = NSImage(systemSymbolName: AudioOutputDevice.genericSymbol, accessibilityDescription: nil)
-        deviceButton.contentTintColor = .labelColor
+        deviceButton.contentTintColor = NSColor(white: 0.97, alpha: 1)
         deviceButton.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
         deviceButton.setAccessibilityIdentifier("audio-output-picker")
 
-        divider.boxType = .custom
-        divider.borderWidth = 0
-        divider.fillColor = .separatorColor
-        divider.alphaValue = 0.68
-        divider.setAccessibilityElement(false)
         speaker.imageScaling = .scaleProportionallyDown
         speaker.contentTintColor = .secondaryLabelColor
         speaker.setAccessibilityElement(false)
+        // Keep AppKit's thumb and mouse tracking; only the muted two-tone rail is drawn here.
+        slider.cell = VolumeTrackCell()
         slider.minValue = 0
         slider.maxValue = 1
         slider.isContinuous = true
@@ -257,7 +298,6 @@ final class AudioOutputStripView: NSView {
         if #available(macOS 26.0, *) { slider.tintProminence = .none }
 
         addSubview(deviceButton)
-        addSubview(divider)
         addSubview(speaker)
         addSubview(slider)
         slider.editingChanged = { [weak self] editing in
@@ -287,10 +327,9 @@ final class AudioOutputStripView: NSView {
     private func applyGeometry() {
         let layout = geometry
         deviceButton.frame = layout.device
-        divider.frame = layout.divider
         speaker.frame = layout.speaker
         slider.frame = layout.slider
-        buttonCell.titleOpacity = max(0, 1 - 2 * progress)
+        buttonCell.volumeExpansion = progress
         deviceButton.needsDisplay = true
     }
 
@@ -305,6 +344,10 @@ final class AudioOutputStripView: NSView {
         }
         if menuPresented && !self.menuPresented { stopAnimation() }
         self.menuPresented = menuPresented
+        if menuChanged {
+            buttonCell.menuPresented = menuPresented
+            deviceButton.needsDisplay = true
+        }
         if entered || menuChanged || lastOutput != volume.outputDevice {
             lastOutput = volume.outputDevice
             if let device = lastOutput {
@@ -321,7 +364,6 @@ final class AudioOutputStripView: NSView {
         let speakerName = volume.value == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill"
         speaker.image = NSImage(systemSymbolName: speakerName, accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 10, weight: .regular))
-        slider.trackFillColor = NSColor(white: isDark ? 0.60 : 0.35, alpha: 1)
         slider.isEnabled = volume.available
         if !dragging { slider.doubleValue = volume.value }
         slider.toolTip = volume.available ? "系统输出音量" : "当前输出设备不支持系统音量调整"

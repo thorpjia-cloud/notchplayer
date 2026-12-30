@@ -1,6 +1,6 @@
 import SwiftUI
 
-private struct ResolvedContinuousCorner: Shape {
+struct ResolvedContinuousCorner: Shape {
     var radius: CGFloat
     func path(in rect: CGRect) -> Path {
         // Rebuild primitive elements: returning the original Path preserves its rounded-rect
@@ -36,18 +36,16 @@ struct NotchCornerContainer: ViewModifier {
 
 struct DeviceCornerBackground: View {
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    let isPressed: Bool
 
     var body: some View {
         let outline = ResolvedContinuousCorner(radius: NotchCorners.contentRadius)
-        let fill: [Color] = colorScheme == .dark
-            ? [Color(.sRGB, white: 1, opacity: 0.075), Color(.sRGB, white: 1, opacity: 0.025)]
-            : [Color(.sRGB, white: 1, opacity: 0.22), Color(.sRGB, white: 0.99, opacity: 0.12)]
+        let isDark = colorScheme == .dark
+        let fill = isDark ? Color(.sRGB, red: 0.408, green: 0.431, blue: 0.451, opacity: 0.34)
+                          : Color(.sRGB, white: 0.993, opacity: 0.48)
 
-        outline.fill(LinearGradient(colors: fill, startPoint: .top, endPoint: .bottom))
-            .opacity(isPressed ? 0.72 : 1)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isPressed)
+        outline.fill(fill)
+            .shadow(color: .black.opacity(isDark ? 0.19 : 0.12), radius: 3.3, y: 2.2)
+            .shadow(color: .black.opacity(isDark ? 0.12 : 0.075), radius: 0.85, y: 0.85)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
     }

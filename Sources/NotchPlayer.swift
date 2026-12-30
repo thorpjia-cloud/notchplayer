@@ -189,13 +189,10 @@ struct SiriGlassSurface: View {
     }
     var body: some View {
         ZStack {
+            // The same backdrop follows the panel outline before and after it gains focus.
+            StableBackdrop(expanded: true, material: .popover, opacity: panelAppearance.backdropOpacity)
+                .clipShape(outline).opacity(reveal)
             if #available(macOS 26.0, *) {
-                if panelAppearance.usesLightBackdrop {
-                    // A restrained native blur softens high-frequency details underneath
-                    // the existing clear lens without changing the 50% neutral surface.
-                    StableBackdrop(expanded: true, material: .popover, opacity: 0.14)
-                        .clipShape(outline).opacity(reveal)
-                }
                 // Full native optics need the active window path; masking them suppresses the actual lensing.
                 Color.clear
                     .glassEffect(.clear.interactive(false), in: nativeLensOutline)
@@ -203,8 +200,6 @@ struct SiriGlassSurface: View {
                     .opacity(nativeGlassIsActive ? reveal : 0)
                     .environment(\.appearsActive, true)
                     .materialActiveAppearance(.active)
-            } else {
-                StableBackdrop(expanded: true).clipShape(outline).opacity(reveal)
             }
             outline.fill(panelAppearance.surface).opacity(reveal)
             // GeometryReader prevents the transition layer's fixed height from enlarging the collapsed background.
@@ -262,41 +257,6 @@ struct GlassLiftShadow: View {
         }
         .opacity(glassReveal(progress, from: 0.22, to: 0.92))
         .allowsHitTesting(false).accessibilityHidden(true)
-    }
-}
-
-struct GlassReflectionStroke: View {
-    var topHeight: CGFloat
-    var progress: CGFloat
-    var outline: NotchOutline
-    private var rim: NotchOutline {
-        var shape = outline
-        shape.drawsTopEdge = false
-        return shape
-    }
-    var body: some View {
-        // A directional hairline stays legible between the sparse native specular peaks.
-        rim
-            .stroke(LinearGradient(stops: [
-                .init(color: .white.opacity(0.08), location: 0),
-                .init(color: .white.opacity(0.55), location: 0.24),
-                .init(color: .white.opacity(0.08), location: 0.48),
-                .init(color: .white.opacity(0.20), location: 0.78),
-                .init(color: .white.opacity(0.12), location: 1)
-            ], startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1.0)
-            .shadow(color: .black.opacity(0.16), radius: 0.35, y: 0.5)
-            .mask {
-                GeometryReader { geometry in
-                    VStack(spacing: 0) {
-                        Color.clear.frame(height: min(topHeight, geometry.size.height))
-                        LinearGradient(colors: [.clear, .white], startPoint: .top, endPoint: .bottom)
-                            .frame(height: min(8, max(0, geometry.size.height - topHeight)))
-                        Color.white
-                    }
-                }
-            }
-            .opacity(glassReveal(progress, from: 0.22, to: 0.90))
-            .allowsHitTesting(false).accessibilityHidden(true)
     }
 }
 
@@ -413,7 +373,6 @@ private struct NotchMorph<Header: View, Controls: View>: View, Animatable {
                 }
             }
             .background { GlassLiftShadow(progress: progress, outline: outline) }
-            .overlay { GlassReflectionStroke(topHeight: usesBlackHeader ? topHeight : 0, progress: progress, outline: outline) }
             .overlay {
                 // Only dark menu bars need an opaque cap; the native lens remains continuous underneath.
                 Color.black.frame(height: topHeight)
@@ -597,7 +556,7 @@ struct MusicView: View {
                                       model.outputPickerButton = strip.deviceButton
                                   })
                     .frame(maxWidth: .infinity).frame(height: 40)
-                    .background { DeviceCornerBackground(isPressed: model.outputPickerPresented) }
+                    .background { DeviceCornerBackground() }
             }
             .frame(maxWidth: .infinity).frame(height: NotchLayout.expandedArtworkSize)
             .modifier(PanelContentMotion(progress: model.expanded ? 1 : 0))

@@ -42,22 +42,27 @@ struct PanelAppearance {
     let artworkColor: NSColor
 
     private var isDark: Bool { colorScheme == .dark }
-    private var backgroundWhite: CGFloat { isDark ? 0.09 : 0.97 }
-    private var surfaceOpacity: CGFloat { isDark ? 0.90 : 0.50 }
-    var usesLightBackdrop: Bool { !isDark }
-
-    var surface: Color {
-        Color(nsColor: NSColor(srgbRed: backgroundWhite, green: backgroundWhite, blue: backgroundWhite, alpha: surfaceOpacity))
+    private var surfaceColor: NSColor {
+        isDark ? NSColor(srgbRed: 23 / 255, green: 36 / 255, blue: 42 / 255, alpha: 0.73)
+               : NSColor(srgbRed: 213 / 255, green: 219 / 255, blue: 217 / 255, alpha: 0.25)
     }
+    var backdropOpacity: CGFloat { isDark ? 0.56 : 0.74 }
+
+    var surface: Color { Color(nsColor: surfaceColor) }
 
     var progressTint: Color {
         let ink = NSColor(srgbRed: isDark ? 1 : 0, green: isDark ? 1 : 0, blue: isDark ? 1 : 0, alpha: 1)
         guard let artwork = artworkColor.usingColorSpace(.sRGB) else { return Color(nsColor: ink) }
-        // The neutral surface may sit over any desktop color. Compare against the
-        // least favorable luminance on the actual surface, including its transparency.
+        // Estimate contrast against the least favorable desktop luminance,
+        // using the same tint and opacity as the rendered surface.
         let desktop: CGFloat = isDark ? 1 : 0
-        let base = backgroundWhite * surfaceOpacity + desktop * (1 - surfaceOpacity)
-        let reference = Self.linearize(base)
+        let tint = surfaceColor
+        func composite(_ channel: CGFloat) -> CGFloat {
+            Self.linearize(channel * tint.alphaComponent + desktop * (1 - tint.alphaComponent))
+        }
+        let reference = 0.2126 * composite(tint.redComponent)
+            + 0.7152 * composite(tint.greenComponent)
+            + 0.0722 * composite(tint.blueComponent)
         for step in 0...10 {
             let fraction = CGFloat(step) / 10
             guard let candidate = artwork.blended(withFraction: fraction, of: ink)?.usingColorSpace(.sRGB) else { break }
