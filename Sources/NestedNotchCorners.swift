@@ -42,8 +42,13 @@ struct DeviceCornerBackground: View {
         let isDark = colorScheme == .dark
         let fill = isDark ? Color(.sRGB, red: 0.408, green: 0.431, blue: 0.451, opacity: 0.34)
                           : Color(.sRGB, white: 0.993, opacity: 0.48)
+        let leadingRadius = AudioOutputStripGeometry.compactDeviceWidth / 2
+        let leadingMask = UnevenRoundedRectangle(topLeadingRadius: leadingRadius, bottomLeadingRadius: leadingRadius,
+                                                 bottomTrailingRadius: 0, topTrailingRadius: 0, style: .circular)
 
         outline.fill(fill)
+            // Hide the translucent leading edge behind the device key, even when it is round.
+            .clipShape(leadingMask.offset(x: 0.5))
             .shadow(color: .black.opacity(isDark ? 0.19 : 0.12), radius: 3.3, y: 2.2)
             .shadow(color: .black.opacity(isDark ? 0.12 : 0.075), radius: 0.85, y: 0.85)
             .allowsHitTesting(false)
