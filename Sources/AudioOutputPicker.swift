@@ -35,10 +35,15 @@ struct AudioOutputDevice: Equatable {
     private var transportSymbol: String {
         switch transport {
         case kAudioDeviceTransportTypeAirPlay: return "airplayaudio"
+        case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE:
+            let label = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let earphoneName = #"^(?:LE[ _-]+)?(?:Sony[ _-]+)?LinkBuds(?:[ _-]+(?:Open|Fit|S))?$|\b(?:headphones|headset|earbuds)$|(?:耳机|耳機)$"#
+            // Bluetooth transport alone does not distinguish headphones from speakers.
+            return label.range(of: earphoneName, options: [.regularExpression, .caseInsensitive]) == nil
+                ? Self.genericSymbol : "headphones"
         case kAudioDeviceTransportTypeBuiltIn: return "laptopcomputer"
         case kAudioDeviceTransportTypeHDMI, kAudioDeviceTransportTypeDisplayPort: return "display"
         case kAudioDeviceTransportTypeUSB: return "cable.connector"
-        // Bluetooth transport can carry speakers as well as headphones.
         default: return Self.genericSymbol
         }
     }
@@ -47,6 +52,7 @@ struct AudioOutputDevice: Equatable {
         if let modelSymbol {
             if let image = load(modelSymbol) { return image }
             if modelSymbol.hasPrefix("airpods.gen"), let image = load("airpods") { return image }
+            return load("headphones") ?? load(Self.genericSymbol)
         }
         return load(transportSymbol) ?? load(Self.genericSymbol)
     }
