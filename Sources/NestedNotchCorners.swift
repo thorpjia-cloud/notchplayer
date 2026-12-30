@@ -40,7 +40,7 @@ struct DeviceCornerBackground: View {
     var body: some View {
         let outline = ResolvedContinuousCorner(radius: NotchCorners.contentRadius)
         let isDark = colorScheme == .dark
-        let fill = isDark ? Color(.sRGB, red: 0.408, green: 0.431, blue: 0.451, opacity: 0.34)
+        let fill = isDark ? Color(.sRGB, red: 109 / 255, green: 109 / 255, blue: 109 / 255, opacity: 0.34)
                           : Color(.sRGB, white: 0.993, opacity: 0.48)
         let leadingRadius = AudioOutputStripGeometry.compactDeviceWidth / 2
         let leadingMask = UnevenRoundedRectangle(topLeadingRadius: leadingRadius, bottomLeadingRadius: leadingRadius,

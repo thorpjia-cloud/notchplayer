@@ -147,7 +147,7 @@ private final class OutputButtonCell: NSButtonCell {
 
     override func drawInterior(withFrame frame: NSRect, in view: NSView) {
         let isDark = view.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let graphite = isDark ? (pressed ? (27, 29, 31) : (35, 37, 39))
+        let graphite = isDark ? (pressed ? (29, 29, 29) : (37, 37, 37))
                               : (pressed ? (46, 48, 51) : (54, 56, 59))
         let tint = NSColor(white: 0.97, alpha: 1)
         let fill = NSColor(srgbRed: CGFloat(graphite.0) / 255, green: CGFloat(graphite.1) / 255,
