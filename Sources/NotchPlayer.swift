@@ -190,7 +190,8 @@ struct SiriGlassSurface: View {
     var body: some View {
         ZStack {
             // The same backdrop follows the panel outline before and after it gains focus.
-            StableBackdrop(expanded: true, material: .popover, opacity: panelAppearance.backdropOpacity)
+            StableBackdrop(expanded: true, material: panelAppearance.backdropMaterial,
+                           opacity: panelAppearance.backdropOpacity)
                 .clipShape(outline).opacity(reveal)
             if #available(macOS 26.0, *) {
                 // Full native optics need the active window path; masking them suppresses the actual lensing.

@@ -44,9 +44,16 @@ struct PanelAppearance {
     private var isDark: Bool { colorScheme == .dark }
     private var surfaceColor: NSColor {
         isDark ? NSColor(srgbRed: 23 / 255, green: 36 / 255, blue: 42 / 255, alpha: 0.73)
-               : NSColor(srgbRed: 213 / 255, green: 219 / 255, blue: 217 / 255, alpha: 0.25)
+               : NSColor(srgbRed: 159 / 255, green: 173 / 255, blue: 179 / 255, alpha: 0.34)
     }
-    var backdropOpacity: CGFloat { isDark ? 0.56 : 0.74 }
+    var backdropMaterial: NSVisualEffectView.Material { isDark ? .popover : .underWindowBackground }
+    var backdropOpacity: CGFloat {
+        if isDark { return 0.56 }
+        // The clear lens contributes diffusion on macOS 26. Keep the
+        // secondary window material from washing out its background.
+        if #available(macOS 26.0, *) { return 0.46 }
+        return 1
+    }
 
     var surface: Color { Color(nsColor: surfaceColor) }
 

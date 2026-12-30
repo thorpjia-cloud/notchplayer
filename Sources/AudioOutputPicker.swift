@@ -153,10 +153,21 @@ private final class OutputButtonCell: NSButtonCell {
         let fill = NSColor(srgbRed: CGFloat(graphite.0) / 255, green: CGFloat(graphite.1) / 255,
                            blue: CGFloat(graphite.2) / 255, alpha: 1)
         if let context = NSGraphicsContext.current?.cgContext {
-            let outline = ResolvedContinuousCorner(radius: NotchCorners.contentRadius)
             context.saveGState()
             context.setFillColor(fill.cgColor)
-            context.addPath(outline.path(in: frame).cgPath)
+            if volumeExpansion >= 1 {
+                context.addPath(CGPath(ellipseIn: frame, transform: nil))
+            } else {
+                if volumeExpansion > 0 {
+                    // Round the silhouette toward a circle while its width closes.
+                    let rounding = min(frame.width, frame.height) / 2 * volumeExpansion
+                    context.addPath(CGPath(roundedRect: frame, cornerWidth: rounding,
+                                           cornerHeight: rounding, transform: nil))
+                    context.clip()
+                }
+                let outline = ResolvedContinuousCorner(radius: NotchCorners.contentRadius)
+                context.addPath(outline.path(in: frame).cgPath)
+            }
             context.fillPath()
             context.restoreGState()
         }
@@ -191,7 +202,7 @@ private final class OutputButton: NSButton {
 }
 
 struct AudioOutputStripGeometry {
-    static let compactDeviceWidth: CGFloat = 36
+    static let compactDeviceWidth: CGFloat = 40
 
     let device: CGRect
     let speaker: CGRect
