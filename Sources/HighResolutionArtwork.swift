@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import ImageIO
 import SQLite3
@@ -201,5 +202,87 @@ final class HighResolutionArtwork {
             } else if !matches.isEmpty { break }
         }
         return matches
+    }
+}
+
+enum NetEasePlaybackCache {
+    struct Playback: Equatable, Sendable {
+        let pid: pid_t
+        var item: String
+        let startedAt: Date
+
+        init?(metadata: [String: Any], now: Date) {
+            guard metadata["bundleIdentifier"] as? String == ArtworkState.Track.netEaseSource,
+                  metadata["playing"] as? Bool == true,
+                  let pid = (metadata["processIdentifier"] as? NSNumber).flatMap({ pid_t(exactly: $0.int64Value) }), pid > 0,
+                  let item = metadata["contentItemIdentifier"] as? String, !item.isEmpty,
+                  let elapsed = (metadata["elapsedTimeMicros"] as? NSNumber)?.doubleValue, (0...2_000_000).contains(elapsed),
+                  let timestamp = (metadata["timestampEpochMicros"] as? NSNumber)?.doubleValue, timestamp.isFinite, timestamp > 0,
+                  let rate = (metadata["playbackRate"] as? NSNumber)?.doubleValue, (0.25...4).contains(rate) else { return nil }
+            let reportedAt = Date(timeIntervalSince1970: timestamp / 1_000_000)
+            let age = now.timeIntervalSince(reportedAt)
+            guard age >= -3 else { return nil }
+            if age > 3 {
+                // After a listener reconnect, macOS may replay the original start frame.
+                // Accept it only while its extrapolated playhead is still inside this track.
+                guard let duration = (metadata["durationMicros"] as? NSNumber)?.doubleValue,
+                      (1_000_000...3_600_000_000).contains(duration),
+                      elapsed + age * rate * 1_000_000 < duration else { return nil }
+            }
+            self.pid = pid
+            self.item = item
+            startedAt = reportedAt.addingTimeInterval(-elapsed / (rate * 1_000_000))
+        }
+    }
+
+    struct Reader {
+        let id: Int
+        let createdAt: Date
+        let hasRead: Bool
+    }
+
+    static func verifiedID(candidates: [Int], readers: [Reader], startedAt: Date) -> Int? {
+        guard (2...3).contains(candidates.count), let id = readers.first?.id, candidates.contains(id),
+              readers.allSatisfy({ $0.id == id }), readers.contains(where: {
+                  $0.hasRead && (-1.25...2).contains($0.createdAt.timeIntervalSince(startedAt))
+              }) else { return nil }
+        return id
+    }
+
+    static func verifiedID(candidates: [Int], playback: Playback) -> Int? {
+        guard (2...3).contains(candidates.count),
+              let app = NSRunningApplication(processIdentifier: playback.pid), !app.isTerminated,
+              app.bundleIdentifier == ArtworkState.Track.netEaseSource else { return nil }
+        let pid = playback.pid
+        let reportedSize = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+        let stride = MemoryLayout<proc_fdinfo>.stride
+        guard reportedSize > 0, Int(reportedSize) < 4096 * stride else { return nil }
+        var descriptors = Array(repeating: proc_fdinfo(), count: min(4096, Int(reportedSize) / stride + 32))
+        let bytes = descriptors.withUnsafeMutableBytes {
+            proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0.baseAddress, Int32($0.count))
+        }
+        guard bytes > 0, Int(bytes) < descriptors.count * stride, Int(bytes) % stride == 0 else { return nil }
+
+        let directory = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/com.netease.163music/Caches/online_play_cache").path + "/"
+        var readers: [Reader] = []
+        for descriptor in descriptors.prefix(Int(bytes) / stride) where descriptor.proc_fdtype == PROX_FDTYPE_VNODE {
+            var file = vnode_fdinfowithpath()
+            let size = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
+            guard proc_pidfdinfo(pid, descriptor.proc_fd, PROC_PIDFDVNODEPATHINFO, &file, size) == size,
+                  file.pfi.fi_openflags & UInt32(FREAD | FWRITE) == UInt32(FREAD) else { continue }
+            // Inspect file descriptor metadata only. A prefetch writer or an old cached file
+            // cannot identify the active recording. Never open the cache file itself.
+            let path = withUnsafeBytes(of: &file.pvip.vip_path) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+            guard path.hasPrefix(directory), path.hasSuffix(".uc!") || path.hasSuffix(".uc") else { continue }
+            let name = path.dropFirst(directory.count)
+            guard !name.contains("/"), let separator = name.range(of: "-_-_"),
+                  let id = Int(name[..<separator.lowerBound]), id > 0 else { return nil }
+            let stats = file.pvip.vip_vi.vi_stat
+            let createdAt = Date(timeIntervalSince1970: Double(stats.vst_birthtime) + Double(stats.vst_birthtimensec) / 1_000_000_000)
+            readers.append(Reader(id: id, createdAt: createdAt, hasRead: file.pfi.fi_offset > 0))
+        }
+        guard !app.isTerminated else { return nil }
+        return verifiedID(candidates: candidates, readers: readers, startedAt: playback.startedAt)
     }
 }
