@@ -12,6 +12,7 @@ private final class FixtureClock {
         try stateAndJournal(directory.appendingPathComponent("state"))
         try await recoveryWithoutMediaEvents(directory.appendingPathComponent("pipeline"))
         try await retryNetEaseWithWiderSearch(directory.appendingPathComponent("wider-search"))
+        try await retryNativeConflictOnPlayback(directory.appendingPathComponent("native-conflict"))
         try await catalogExclusionsAndRateLimit(directory.appendingPathComponent("catalog"))
         print("PASS timed lyric monitoring, held-off recovery, misclassification guards, restart, rotation and trial expiry")
     }
@@ -245,6 +246,104 @@ private final class FixtureClock {
         }
     }
 
+    @MainActor private static func retryNativeConflictOnPlayback(_ directory: URL) async throws {
+        for monitored in [false, true] {
+            let instant = Date()
+            let clock = FixtureClock(instant)
+            let progress = PlaybackProgress()
+            let trial = DateInterval(start: instant.addingTimeInterval(-60), duration: 1800)
+            let journal = LyricHealthJournal(directory: directory, version: "fixture", trial: trial, now: { clock.now })
+            let monitor = monitored ? LyricHealthMonitor(trial: trial, journal: journal) : nil
+            let transport = NativeConflictTransport()
+            let oracle = NativeIDFixture()
+            let lyrics = CompactLyrics(progress: progress, now: { clock.now }, health: monitor,
+                                       resolveNativeID: { oracle.resolve($0) }, requestData: transport.request)
+            func snapshot(_ offset: TimeInterval, position: Double = 22, playing: Bool = true, following: Bool = false) {
+                clock.now = instant.addingTimeInterval(offset)
+                progress.update(elapsed: position, timestamp: clock.now, rate: playing ? 1 : 0,
+                                duration: 100, playing: playing, available: true)
+                var media: [String: Any] = ["title": following ? "Following Track" : "Sample Track",
+                                            "artist": "Fixture Artist", "album": "Fixture Record",
+                                            "bundleIdentifier": ArtworkState.Track.netEaseSource]
+                if following { media["uniqueIdentifier"] = "44" }
+                lyrics.update(track: ArtworkState.Track(media), duration: 100, metadata: media)
+            }
+
+            lyrics.setPresentation(width: 180, visible: true)
+            snapshot(0, position: 0)
+            await waitFor("native candidate conflict") { !lyrics.canHint && transport.lyricIDs == ["41", "42"] }
+            precondition(!lyrics.ready && transport.searches == 1)
+
+            let initialOffset: TimeInterval
+            if monitored {
+                clock.now = instant.addingTimeInterval(45)
+                lyrics.setPresentation(width: 180, visible: true)
+                journal.flush()
+                let events = try records(directory.appendingPathComponent("lyrics-monitor.jsonl"))
+                precondition(events.map { $0["event"] as? String } == ["anomaly"])
+                precondition(transport.searches == 1 && oracle.checks == 1, "Monitor must not restart the catalog search")
+                initialOffset = 45
+            } else {
+                snapshot(601)
+                await waitFor("expired conflict can use the normal search again") { transport.lyricIDs.count == 4 }
+                precondition(transport.searches == 2)
+                snapshot(605, following: true)
+                await waitFor("another track loads") { lyrics.line.text == "Following phrase" }
+                snapshot(608)
+                await waitFor("cache re-entry rechecks the local ID") { !lyrics.ready && !lyrics.canHint && oracle.checks == 4 }
+                try await Task.sleep(for: .milliseconds(50))
+                initialOffset = 608
+            }
+            let searches = transport.searches
+            let initialChecks = oracle.checks
+            snapshot(initialOffset + 4)
+            await waitFor("ordinary frame gets its one local check") { oracle.checks == initialChecks + 1 }
+            // Let the detached result reach the main actor before the follow-up frames.
+            try await Task.sleep(for: .milliseconds(50))
+            snapshot(initialOffset + 15)
+            precondition(oracle.checks == initialChecks + 1, "Ordinary frames must preserve the resume check")
+            precondition(transport.searches == searches && !lyrics.ready)
+
+            snapshot(initialOffset + 25, playing: false)
+            // The running app keeps its lyric width while the full panel has focus.
+            let unavailableWidth: CGFloat = monitored ? 180 : 0
+            lyrics.setPresentation(width: unavailableWidth, visible: false, lookupVisible: false)
+            oracle.set("43")
+            snapshot(initialOffset + 230)
+            precondition(oracle.checks == initialChecks + 1, "The expanded panel must not start a hidden lookup")
+            lyrics.setTrackHidden(true)
+            lyrics.setPresentation(width: 180, visible: true)
+            precondition(oracle.checks == initialChecks + 1, "Per-track hiding must block local recovery")
+            lyrics.setPresentation(width: unavailableWidth, visible: false, lookupVisible: false)
+            lyrics.setTrackHidden(false)
+
+            transport.holdVerifiedResponse = monitored
+            lyrics.setPresentation(width: 180, visible: true)
+            if monitored {
+                await waitFor("returning to the notch starts the verified request without another media frame") {
+                    transport.pendingResponse != nil
+                }
+                lyrics.setPresentation(width: 180, visible: true)
+                precondition(oracle.checks == initialChecks + 2)
+                snapshot(initialOffset + 231, following: true)
+                await waitFor("following track wins") { lyrics.line.text == "Following phrase" }
+                transport.releaseHeldResponse()
+                await waitFor("late result actually reaches the transport boundary") { transport.deliveredLate }
+                await Task.yield()
+                precondition(lyrics.line.text == "Following phrase")
+            } else {
+                await waitFor("cached conflict recovers after resume without waiting ten minutes") {
+                    lyrics.ready && lyrics.line.text == "Aligned phrase"
+                }
+                precondition(oracle.checks == initialChecks + 2)
+            }
+            precondition(transport.searches == searches && transport.lyricIDs.filter { $0 == "43" }.count == 1)
+            lyrics.setPresentation(width: 0, visible: false)
+            journal.flush()
+        }
+        print("PASS NetEase conflict resumes on return to the notch, respects cached expiry and hiding, and rejects late replies")
+    }
+
     @MainActor private static func waitFor(_ reason: String, _ condition: () -> Bool) async {
         let deadline = Date().addingTimeInterval(3)
         while !condition() && Date() < deadline { try? await Task.sleep(for: .milliseconds(10)) }
@@ -259,6 +358,67 @@ private final class FixtureClock {
 
     private static func object(_ url: URL) throws -> [String: Any] {
         try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
+    }
+}
+
+private final class NativeIDFixture: @unchecked Sendable {
+    private let lock = NSLock()
+    private var id: String?
+    private var attempts = 0
+
+    var checks: Int { lock.withLock { attempts } }
+    func set(_ id: String) { lock.withLock { self.id = id } }
+
+    func resolve(_ recording: ArtworkState.AlbumTrack) -> String? {
+        lock.withLock {
+            attempts += 1
+            return recording.track.providerTrackID ?? id
+        }
+    }
+}
+
+@MainActor private final class NativeConflictTransport {
+    private(set) var searches = 0
+    private(set) var lyricIDs: [String] = []
+    var holdVerifiedResponse = false
+    private(set) var pendingResponse: CheckedContinuation<Void, Never>?
+    private(set) var deliveredLate = false
+
+    func releaseHeldResponse() {
+        let pending = pendingResponse
+        pendingResponse = nil
+        pending?.resume()
+    }
+
+    func request(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        let url = request.url!
+        precondition(url.host == "music.163.com")
+        let body: [String: Any]
+        switch url.path {
+        case "/api/search/get/web":
+            searches += 1
+            let tracks: [[String: Any]] = [41, 42, 43].map { id in
+                ["id": id, "name": "Sample Track", "artists": [["name": "Fixture Artist"]],
+                 "album": ["name": "Fixture Record"], "duration": 100_000]
+            }
+            body = ["code": 200, "result": ["songs": tracks]]
+        case "/api/song/lyric/v1":
+            let id = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+                .first { $0.name == "id" }?.value ?? ""
+            precondition(["41", "42", "43", "44"].contains(id))
+            lyricIDs.append(id)
+            if id == "43" && holdVerifiedResponse {
+                await withCheckedContinuation { pendingResponse = $0 }
+                deliveredLate = true
+            }
+            let timestamp = id == "42" ? "00:20" : "00:18"
+            let ending = id == "44" ? "Following phrase" : "Aligned phrase"
+            body = ["code": 200, "lrc": ["lyric": "[00:10]Fixture begins\n[\(timestamp)]\(ending)"]]
+        default:
+            preconditionFailure("Unexpected native conflict request")
+        }
+        return (try JSONSerialization.data(withJSONObject: body),
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
     }
 }
 

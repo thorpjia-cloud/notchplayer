@@ -504,20 +504,35 @@ private final class FixtureDefaults: UserDefaults {
                 let query = items.first { $0.name == "s" }!.value!
                 precondition(!query.contains("Fixture Album"), "Album must stay on device for a native search")
                 searched.append(query)
-                let ambiguous = query.hasPrefix("Ambiguous Fixture")
-                let title = ambiguous ? "Ambiguous Fixture" : "Native Fixture"
+                let title = String(query.dropLast(" Fixture Artist".count))
                 func candidate(_ id: Int, album: String = "Fixture Album", artist: String = "Fixture Artist",
                                length: Int = 200024) -> [String: Any] {
                     ["id": id, "name": title, "artists": [["name": artist]], "album": ["name": album], "duration": length]
                 }
-                let candidates = [candidate(3101), candidate(3103, album: "Other Album"),
+                var candidates = [candidate(3101), candidate(3103, album: "Other Album"),
                                   candidate(3104, artist: "Other Artist"), candidate(3105, length: 200600)]
-                body = ["code": 200, "result": ["songs": ambiguous ? candidates + [candidate(3106)] : candidates]]
+                switch title {
+                case "Matching Fixture": candidates += [candidate(3106), candidate(3107)]
+                case "Ambiguous Fixture": candidates += [candidate(3106), candidate(3108)]
+                case "Missing Timeline Fixture": candidates += [candidate(3106), candidate(3109)]
+                case "Over Budget Fixture": candidates += [candidate(3106), candidate(3107), candidate(3108)]
+                default: break
+                }
+                body = ["code": 200, "result": ["songs": candidates]]
             case "/api/song/lyric/v1":
                 let id = items.first { $0.name == "id" }!.value!
-                precondition(id == "3101" || id == "3102")
+                precondition(["3101", "3102", "3106", "3107", "3108", "3109"].contains(id))
                 fetched.append(id)
-                body = ["code": 200, "lrc": ["lyric": DiagnosisLyrics.words]]
+                if id == "3109" {
+                    body = ["code": 200, "nolyric": true]
+                } else {
+                    let timeline = id == "3108" ? DiagnosisLyrics.words.replacingOccurrences(of: "[00:12]", with: "[00:11]")
+                                               : DiagnosisLyrics.words
+                    body = ["code": 200, "lrc": ["lyric": timeline]]
+                }
+            case "/api/song/lyric":
+                precondition(items.first { $0.name == "id" }?.value == "3109")
+                body = ["code": 200, "nolyric": true]
             default:
                 preconditionFailure("Unexpected native fallback request")
             }
@@ -534,13 +549,23 @@ private final class FixtureDefaults: UserDefaults {
         use("Native Fixture")
         await waitFor("native fallback displays verified timed lyrics") { lyrics.ready && !lyrics.line.text.isEmpty }
         precondition(searched == ["Native Fixture Fixture Artist"] && fetched == ["3101"])
+        use("Matching Fixture")
+        await waitFor("three matching IDs agree on text and timing") { lyrics.ready && !lyrics.line.text.isEmpty }
+        precondition(fetched.suffix(3) == ["3101", "3106", "3107"])
         use("Ambiguous Fixture")
         await waitFor("native fallback rejects conflicting IDs") { !lyrics.canHint }
-        precondition(!lyrics.ready && fetched == ["3101"])
+        precondition(!lyrics.ready && fetched.suffix(3) == ["3101", "3106", "3108"])
+        use("Missing Timeline Fixture")
+        await waitFor("a missing timeline does not establish agreement") { !lyrics.canHint }
+        precondition(!lyrics.ready && fetched.suffix(3) == ["3101", "3106", "3109"])
+        let verificationCount = fetched.count
+        use("Over Budget Fixture")
+        await waitFor("four candidates are outside the request budget") { !lyrics.canHint }
+        precondition(!lyrics.ready && fetched.count == verificationCount)
         use("Direct Fixture", id: "3102")
         await waitFor("trusted native ID still uses the direct path") { lyrics.ready && !lyrics.line.text.isEmpty }
-        precondition(searched.count == 2 && fetched == ["3101", "3102"])
-        print("PASS NetEase missing native ID restores timed text from a unique same-edition match, rejects conflicts and keeps direct IDs")
+        precondition(searched.count == 5 && fetched.count == verificationCount + 1 && fetched.last == "3102")
+        print("PASS NetEase native fallback: unique match, three agreeing IDs, conflicts, missing timeline, request cap and direct IDs")
     }
 
     @MainActor private static func waitFor(_ context: String, _ condition: () -> Bool) async {
