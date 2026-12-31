@@ -226,9 +226,12 @@ final class CompactLyrics: ObservableObject {
         var id: String?
         let canWake: Bool
         let durationMismatch: Bool
+        var timedOut = false
+        var exhaustedByTimeout = false
     }
     private var nativeFailure: NativeLookupFailure?
     private var usedNativeFailureWake = false
+    private var usedNativeTimeoutRecovery = false
     private var nativeRetryTimer: Timer?
     private var netEasePlayback: NetEasePlaybackCache.Playback?
     private var netEasePausedMicros: Double?
@@ -440,6 +443,7 @@ final class CompactLyrics: ObservableObject {
             } else {
                 nativeFailure = nil
                 usedNativeFailureWake = false
+                usedNativeTimeoutRecovery = false
             }
             healthProvider = nil
             healthStage = nil
@@ -502,6 +506,10 @@ final class CompactLyrics: ObservableObject {
             && (progress.duration == 0 || progress.position(at: now()) < progress.duration)
     }
 
+    private var requiresNativeTimeoutRecovery: Bool {
+        nativeFailure?.exhaustedByTimeout == true && nativeConflictRetry == nil && !filteredMiss
+    }
+
     private func scheduleNativeRetry() {
         nativeRetryTimer?.invalidate()
         nativeRetryTimer = nil
@@ -537,7 +545,8 @@ final class CompactLyrics: ObservableObject {
         RunLoop.main.add(timer, forMode: .common)
     }
 
-    private func load(widenNetEaseSearch: Bool = false, onlyVerifiedNativeID: Bool = false) {
+    private func load(widenNetEaseSearch: Bool = false, onlyVerifiedNativeID: Bool = false,
+                      recoveringNativeTimeout: Bool = false) {
         guard width > 0, let track else { setCues([]); return }
         guard request == nil, onlyVerifiedNativeID || now() >= nextLookup else { return }
         if let retry = nativeConflictRetry, !onlyVerifiedNativeID, nativeFailure == nil {
@@ -559,6 +568,9 @@ final class CompactLyrics: ObservableObject {
             return
         }
         guard case .netEase(let song) = track else { return }
+        // After the ordinary retry also times out, let the existing health budget
+        // arbitrate every trigger, including incoming media and presentation events.
+        if requiresNativeTimeoutRecovery && !recoveringNativeTimeout { return }
         if nativeFailure != nil && (!lookupVisible || hiddenForTrack) { return }
         if let until = catalogPausedUntil[.netEase], now() < until {
             nextLookup = max(nextLookup, until)
@@ -611,6 +623,11 @@ final class CompactLyrics: ObservableObject {
                 self.applyLookup(entry)
                 return
             }
+            let usesNativeWake = self.nativeFailure != nil && !self.usedNativeFailureWake
+            if recoveringNativeTimeout {
+                guard self.nativeRetryEligible, !self.usedNativeTimeoutRecovery else { self.request = nil; return }
+                self.usedNativeTimeoutRecovery = true
+            }
             if self.nativeFailure != nil {
                 guard self.lookupVisible, !self.hiddenForTrack else { self.request = nil; return }
                 // Media, presentation and the one-shot wake share the same due retry.
@@ -651,7 +668,12 @@ final class CompactLyrics: ObservableObject {
                     self.catalogPausedUntil[.netEase] = end
                     self.nextLookup = max(self.nextLookup, end)
                     self.nativeFailure = NativeLookupFailure(id: id, canWake: true, durationMismatch: false)
-                case .timedOut, .temporaryFailure, .invalidResponse:
+                case .timedOut:
+                    let exhausted = self.nativeFailure?.timedOut == true
+                        && (usesNativeWake || self.nativeFailure?.exhaustedByTimeout == true)
+                    self.nativeFailure = NativeLookupFailure(id: id, canWake: true, durationMismatch: false,
+                                                              timedOut: true, exhaustedByTimeout: exhausted)
+                case .temporaryFailure, .invalidResponse:
                     self.nativeFailure = NativeLookupFailure(id: id, canWake: true, durationMismatch: false)
                 case .durationMismatch:
                     self.nativeFailure = NativeLookupFailure(id: id, canWake: true, durationMismatch: true)
@@ -1277,8 +1299,14 @@ final class CompactLyrics: ObservableObject {
         let stale = (cueOwner.map { $0 != lookupRevision } ?? false)
             || (!line.text.isEmpty && lineOwner != lookupRevision)
         let nativeRetryHandled = nativeFailure.map { $0.canWake || usedNativeFailureWake } ?? false
-        let canRetryAt = track == nil || nativeConflictRetry != nil || nativeRetryHandled ? Date.distantFuture
-            : lookupStartedAt?.addingTimeInterval(75) ?? (filteredMiss ? instant : nextLookup)
+        let canRecoverNativeTimeout = hasPlayback && request == nil && requiresNativeTimeoutRecovery && !usedNativeTimeoutRecovery
+        let canRetryAt: Date
+        if canRecoverNativeTimeout {
+            canRetryAt = max(nextLookup, catalogPausedUntil[.netEase] ?? .distantPast)
+        } else {
+            canRetryAt = track == nil || nativeConflictRetry != nil || nativeRetryHandled ? Date.distantFuture
+                : lookupStartedAt?.addingTimeInterval(75) ?? (filteredMiss ? instant : nextLookup)
+        }
         let source: LyricHealthMonitor.Source
         switch presentationTrack?.track.source {
         case ArtworkState.Track.netEaseSource: source = .netEase
@@ -1310,13 +1338,17 @@ final class CompactLyrics: ObservableObject {
                     healthRetry = request != nil
                 }
             case .retryLookup:
-                request?.cancel()
-                request = nil
-                let rejectedCandidates = filteredMiss
-                if rejectedCandidates, let key = track?.cacheKey { cache[key] = nil }
-                filteredMiss = false
-                nextLookup = .distantPast
-                load(widenNetEaseSearch: rejectedCandidates)
+                if canRecoverNativeTimeout {
+                    load(recoveringNativeTimeout: true)
+                } else {
+                    request?.cancel()
+                    request = nil
+                    let rejectedCandidates = filteredMiss
+                    if rejectedCandidates, let key = track?.cacheKey { cache[key] = nil }
+                    filteredMiss = false
+                    nextLookup = .distantPast
+                    load(widenNetEaseSearch: rejectedCandidates)
+                }
                 healthRetry = request != nil
             }
         }

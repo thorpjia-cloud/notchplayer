@@ -18,6 +18,7 @@ private final class FixtureClock {
         try await nativeVisibilityDefersLookup()
         await nativeIncompleteAndDurationReplay()
         try await nativeFailureSharesWakeBudget()
+        try await nativeTimeoutRecovery(directory.appendingPathComponent("native-timeout"))
         await resolveNativeConflictFromCacheReader()
         try await resolveAgedCacheAfterConflict()
         try await catalogExclusionsAndRateLimit(directory.appendingPathComponent("catalog"))
@@ -551,6 +552,104 @@ private final class FixtureClock {
         print("PASS Retry-After survives reopening and same-ID duration updates; due media retry consumes the single wake")
     }
 
+    @MainActor private static func nativeTimeoutRecovery(_ directory: URL) async throws {
+        for scenario in ["no recorder", "recording", "persistent", "hidden", "new track", "mixed failure", "pause and resume", "panel return"] {
+            let start = Date().addingTimeInterval(-43)
+            let clock = FixtureClock(start)
+            let progress = PlaybackProgress()
+            progress.update(elapsed: 0, timestamp: start, rate: 1, duration: 100, playing: true, available: true)
+            let trial = DateInterval(start: start.addingTimeInterval(-60), duration: 1800)
+            let journal = LyricHealthJournal(directory: directory, version: "fixture", trial: trial, now: { clock.now })
+            let recorder = scenario == "recording" ? LyricHealthMonitor(journal: journal) : nil
+            var rounds = 0
+            var following = 0
+            let lyrics = CompactLyrics(progress: progress, now: { clock.now }, health: recorder, requestData: { request in
+                let url = request.url!
+                let id = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "id" }?.value
+                precondition(url.host == "music.163.com" && url.path.hasPrefix("/api/song/lyric"))
+                if id == "44" { following += 1 }
+                else {
+                    precondition(id == "43")
+                    rounds += 1
+                    let completions: [TimeInterval] = [6, 12, 28, 34, 50, 56]
+                    if rounds <= 4 || (rounds <= 6 && scenario == "persistent") {
+                        clock.now = start.addingTimeInterval(completions[rounds - 1])
+                        if scenario == "mixed failure" && rounds > 2 {
+                            return (Data(), HTTPURLResponse(url: url, statusCode: 503, httpVersion: nil, headerFields: nil)!)
+                        }
+                        throw URLError(.timedOut)
+                    }
+                }
+                let cues = ["code": 200, "lrc": ["lyric": "[00:40]Recovered fixture\n[00:52]Second fixture\n[01:08]Third fixture\n[01:22]Final fixture"]] as [String: Any]
+                return (try JSONSerialization.data(withJSONObject: cues),
+                        HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            })
+            let track = nativeTrack(id: "43")
+            lyrics.setPresentation(width: 180, visible: true)
+            lyrics.update(track: track, duration: 100)
+            await waitFor("initial call and legacy fallback both time out") { rounds == 2 }
+            clock.now = start.addingTimeInterval(22)
+            lyrics.update(track: track, duration: 100)
+            await waitFor("native retry and legacy fallback both finish") { rounds == 4 }
+
+            if scenario == "hidden" { lyrics.setTrackHidden(true) }
+            if scenario == "pause and resume" {
+                clock.now = start.addingTimeInterval(37)
+                progress.update(elapsed: 37, timestamp: clock.now, rate: 0, duration: 100, playing: false, available: true)
+                lyrics.update(track: track, duration: 100)
+            }
+            if scenario == "panel return" {
+                clock.now = start.addingTimeInterval(37)
+                lyrics.setPresentation(width: 180, visible: false)
+            }
+            if scenario == "new track" {
+                lyrics.update(track: nativeTrack(id: "44"), duration: 100)
+                await waitFor("new track receives its own lyrics") { following == 1 && lyrics.ready }
+            }
+            clock.now = start.addingTimeInterval(43)
+            if scenario == "persistent" { lyrics.update(track: track, duration: 100) }
+            precondition(rounds == 4, "Native timeout recovery cannot bypass the 10-second cooldown")
+            clock.now = start.addingTimeInterval(44)
+            if scenario == "pause and resume" || scenario == "panel return" {
+                try await Task.sleep(for: .milliseconds(1150))
+                precondition(rounds == 4, "An interrupted playback cannot use its pending recovery")
+                clock.now = start.addingTimeInterval(48)
+                if scenario == "pause and resume" {
+                    progress.update(elapsed: 37, timestamp: clock.now, rate: 1, duration: 100, playing: true, available: true)
+                    lyrics.update(track: track, duration: 100)
+                } else {
+                    lyrics.setPresentation(width: 180, visible: true)
+                }
+                clock.now = start.addingTimeInterval(77)
+                lyrics.setPresentation(width: 180, visible: true)
+                precondition(rounds == 4, "Returning playback must still satisfy the visibility grace period")
+                clock.now = start.addingTimeInterval(80)
+                lyrics.setPresentation(width: 180, visible: true)
+                await waitFor("\(scenario): qualifies again for the unused recovery") { rounds == 5 && lyrics.ready && !lyrics.line.text.isEmpty }
+            } else if scenario == "persistent" {
+                lyrics.update(track: track, duration: 100)
+                lyrics.setPresentation(width: 180, visible: true)
+                await waitFor("due frame and presentation share one recovery") { rounds == 6 }
+                clock.now = start.addingTimeInterval(67)
+                lyrics.update(track: track, duration: 100)
+                try await Task.sleep(for: .milliseconds(100))
+                precondition(rounds == 6 && !lyrics.ready, "Repeated timeouts must not renew the extra recovery")
+            } else if ["hidden", "new track", "mixed failure"].contains(scenario) {
+                try await Task.sleep(for: .milliseconds(1150))
+                precondition(rounds == 4)
+            } else {
+                await waitFor("\(scenario): timeout recovery wakes without a media frame") { rounds == 5 && lyrics.ready && !lyrics.line.text.isEmpty }
+            }
+            lyrics.setPresentation(width: 0, visible: false)
+            if recorder != nil {
+                journal.flush()
+                let events = try records(directory.appendingPathComponent("lyrics-monitor.jsonl"))
+                precondition(events.map { $0["event"] as? String } == ["anomaly", "recoveryAttempt", "recovered"])
+            }
+        }
+        print("PASS NetEase two-timeout recovery wakes once, shares media and visibility triggers, and respects track and failure boundaries")
+    }
+
     private static func cacheReader(_ id: Int, createdAt: Date, offset: Int64 = 1,
                                     descriptor: Int32 = 11, inode: UInt64 = 101) -> NetEasePlaybackCache.Reader {
         let epoch = createdAt.timeIntervalSince1970
@@ -560,7 +659,7 @@ private final class FixtureClock {
     }
 
     @MainActor private static func resolveNativeConflictFromCacheReader() async {
-        let start = Date()
+        let start = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970))
         let candidates: Set<Int> = [41, 42, 43]
         typealias Snapshot = NetEasePlaybackCache.Snapshot
         let active = cacheReader(42, createdAt: start.addingTimeInterval(-0.854))

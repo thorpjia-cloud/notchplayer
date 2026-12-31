@@ -93,7 +93,15 @@ final class LyricHealthMonitor {
         }
 
         if currentTrack != sample.track || !sample.eligible {
-            if let episode { record("interrupted", episode, sample, now, track: currentTrack) }
+            if let episode {
+                record("interrupted", episode, sample, now, track: currentTrack)
+                // A pause or a hidden panel can interrupt the wait before a native
+                // timeout recovery is dispatched. Keep the unused attempt available.
+                if currentTrack == sample.track, episode.reason == .slowLookup, episode.source == .netEase,
+                   episode.stage == .timeout, episode.attempted == nil {
+                    reported.remove(.slowLookup)
+                }
+            }
             episode = nil
             start = nil
             mismatchSince = nil
