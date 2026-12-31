@@ -235,23 +235,55 @@ enum NetEasePlaybackCache {
         }
     }
 
-    struct Reader {
+    struct Reader: Sendable {
         let id: Int
-        let createdAt: Date
-        let hasRead: Bool
+        let descriptor: Int32
+        let device: UInt32
+        let inode: UInt64
+        let birthSeconds: Int64
+        let birthNanoseconds: Int64
+        let offset: Int64
+
+        var createdAt: Date {
+            Date(timeIntervalSince1970: Double(birthSeconds) + Double(birthNanoseconds) / 1_000_000_000)
+        }
+
+        func isSameFile(as other: Reader) -> Bool {
+            id == other.id && descriptor == other.descriptor && device == other.device && inode == other.inode
+                && birthSeconds == other.birthSeconds && birthNanoseconds == other.birthNanoseconds
+        }
     }
 
-    static func verifiedID(candidates: [Int], readers: [Reader], startedAt: Date) -> Int? {
-        guard (2...3).contains(candidates.count), let id = readers.first?.id, candidates.contains(id),
-              readers.allSatisfy({ $0.id == id }), readers.contains(where: {
-                  $0.hasRead && (-1.25...2).contains($0.createdAt.timeIntervalSince(startedAt))
-              }) else { return nil }
-        return id
+    struct Snapshot: Sendable {
+        let launchDate: Date?
+        let readers: [Reader]
+        let completeForComparison: Bool
     }
 
-    static func verifiedID(candidates: [Int], playback: Playback) -> Int? {
-        guard (2...3).contains(candidates.count),
-              let app = NSRunningApplication(processIdentifier: playback.pid), !app.isTerminated,
+    enum Verification: Equatable {
+        case verified(Int)
+        case waitingForMovement
+        case rejected
+    }
+
+    static func verify(candidates: Set<Int>, latest: Snapshot, previous: Snapshot?, startedAt: Date) -> Verification {
+        guard (2...30).contains(candidates.count), let current = latest.readers.first,
+              candidates.contains(current.id), latest.readers.allSatisfy({ $0.id == current.id }) else { return .rejected }
+        if latest.readers.contains(where: { $0.offset > 0 && (-1.25...2).contains($0.createdAt.timeIntervalSince(startedAt)) }) {
+            return .verified(current.id)
+        }
+        guard latest.completeForComparison, latest.readers.count == 1, let launchedAt = latest.launchDate,
+              current.device != 0, current.inode != 0, current.birthSeconds > 0, current.offset > 0,
+              current.createdAt.timeIntervalSince(startedAt) < -1.25 else { return .rejected }
+        guard let previous else { return .waitingForMovement }
+        guard previous.launchDate == launchedAt, previous.completeForComparison, previous.readers.count == 1,
+              let prior = previous.readers.first, prior.offset > 0, current.isSameFile(as: prior),
+              current.offset >= prior.offset else { return .rejected }
+        return current.offset > prior.offset ? .verified(current.id) : .waitingForMovement
+    }
+
+    static func snapshot(playback: Playback) -> Snapshot? {
+        guard let app = NSRunningApplication(processIdentifier: playback.pid), !app.isTerminated,
               app.bundleIdentifier == ArtworkState.Track.netEaseSource else { return nil }
         let pid = playback.pid
         let reportedSize = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
@@ -266,23 +298,32 @@ enum NetEasePlaybackCache {
         let directory = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/com.netease.163music/Caches/online_play_cache").path + "/"
         var readers: [Reader] = []
+        var completeForComparison = true
         for descriptor in descriptors.prefix(Int(bytes) / stride) where descriptor.proc_fdtype == PROX_FDTYPE_VNODE {
             var file = vnode_fdinfowithpath()
             let size = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
-            guard proc_pidfdinfo(pid, descriptor.proc_fd, PROC_PIDFDVNODEPATHINFO, &file, size) == size,
-                  file.pfi.fi_openflags & UInt32(FREAD | FWRITE) == UInt32(FREAD) else { continue }
-            // Inspect file descriptor metadata only. A prefetch writer or an old cached file
-            // cannot identify the active recording. Never open the cache file itself.
+            guard proc_pidfdinfo(pid, descriptor.proc_fd, PROC_PIDFDVNODEPATHINFO, &file, size) == size else {
+                completeForComparison = false
+                continue
+            }
+            // Inspect descriptor metadata only. A write-only prefetch cannot prove playback.
+            let flags = file.pfi.fi_openflags
+            guard flags & UInt32(FREAD) != 0 else { continue }
             let path = withUnsafeBytes(of: &file.pvip.vip_path) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
             guard path.hasPrefix(directory), path.hasSuffix(".uc!") || path.hasSuffix(".uc") else { continue }
+            guard flags & UInt32(FWRITE) == 0 else {
+                completeForComparison = false
+                continue
+            }
             let name = path.dropFirst(directory.count)
             guard !name.contains("/"), let separator = name.range(of: "-_-_"),
                   let id = Int(name[..<separator.lowerBound]), id > 0 else { return nil }
             let stats = file.pvip.vip_vi.vi_stat
-            let createdAt = Date(timeIntervalSince1970: Double(stats.vst_birthtime) + Double(stats.vst_birthtimensec) / 1_000_000_000)
-            readers.append(Reader(id: id, createdAt: createdAt, hasRead: file.pfi.fi_offset > 0))
+            readers.append(Reader(id: id, descriptor: descriptor.proc_fd, device: stats.vst_dev, inode: stats.vst_ino,
+                                  birthSeconds: stats.vst_birthtime, birthNanoseconds: stats.vst_birthtimensec,
+                                  offset: file.pfi.fi_offset))
         }
         guard !app.isTerminated else { return nil }
-        return verifiedID(candidates: candidates, readers: readers, startedAt: playback.startedAt)
+        return Snapshot(launchDate: app.launchDate, readers: readers, completeForComparison: completeForComparison)
     }
 }

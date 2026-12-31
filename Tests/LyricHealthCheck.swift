@@ -19,6 +19,7 @@ private final class FixtureClock {
         await nativeIncompleteAndDurationReplay()
         try await nativeFailureSharesWakeBudget()
         await resolveNativeConflictFromCacheReader()
+        try await resolveAgedCacheAfterConflict()
         try await catalogExclusionsAndRateLimit(directory.appendingPathComponent("catalog"))
         print("PASS timed lyric monitoring, held-off recovery, misclassification guards, restart, rotation and trial expiry")
     }
@@ -550,34 +551,47 @@ private final class FixtureClock {
         print("PASS Retry-After survives reopening and same-ID duration updates; due media retry consumes the single wake")
     }
 
+    private static func cacheReader(_ id: Int, createdAt: Date, offset: Int64 = 1,
+                                    descriptor: Int32 = 11, inode: UInt64 = 101) -> NetEasePlaybackCache.Reader {
+        let epoch = createdAt.timeIntervalSince1970
+        let seconds = Int64(epoch.rounded(.down))
+        return .init(id: id, descriptor: descriptor, device: 1, inode: inode, birthSeconds: seconds,
+                     birthNanoseconds: Int64((epoch - Double(seconds)) * 1_000_000_000), offset: offset)
+    }
+
     @MainActor private static func resolveNativeConflictFromCacheReader() async {
-        typealias Reader = NetEasePlaybackCache.Reader
         let start = Date()
-        let candidates = [41, 42, 43]
-        let active = Reader(id: 42, createdAt: start.addingTimeInterval(-0.854), hasRead: true)
-        let prefetched = Reader(id: 41, createdAt: start, hasRead: false)
-        let old = Reader(id: 41, createdAt: start.addingTimeInterval(-100), hasRead: true)
-        let unrelated = Reader(id: 44, createdAt: start, hasRead: true)
-        precondition(NetEasePlaybackCache.verifiedID(candidates: candidates, readers: [active], startedAt: start) == 42)
+        let candidates: Set<Int> = [41, 42, 43]
+        typealias Snapshot = NetEasePlaybackCache.Snapshot
+        let active = cacheReader(42, createdAt: start.addingTimeInterval(-0.854))
+        let prefetched = cacheReader(41, createdAt: start, offset: 0)
+        let old = cacheReader(41, createdAt: start.addingTimeInterval(-100))
+        let unrelated = cacheReader(44, createdAt: start)
+        func verify(_ readers: [NetEasePlaybackCache.Reader]) -> NetEasePlaybackCache.Verification {
+            NetEasePlaybackCache.verify(candidates: candidates,
+                                      latest: Snapshot(launchDate: start, readers: readers, completeForComparison: true),
+                                      previous: nil, startedAt: start)
+        }
+        precondition(verify([active]) == .verified(42))
         for readers in [[prefetched], [old], [unrelated], [old, active], [prefetched, active], [unrelated, active]] {
-            precondition(NetEasePlaybackCache.verifiedID(candidates: candidates, readers: readers, startedAt: start) == nil)
+            if case .verified = verify(readers) { preconditionFailure("An unverified file selected an edition") }
         }
 
         let clock = FixtureClock(start)
         let progress = PlaybackProgress()
         let transport = NativeConflictTransport()
         let lyrics = CompactLyrics(progress: progress, now: { clock.now }, resolveNativeID: { _ in nil },
-                                   resolvePlaybackID: { ids, playback in
+                                   readPlaybackCache: { playback in
             let elapsed = playback.startedAt.timeIntervalSince(start)
-            let reader: Reader
+            let id: Int
             if (19...21).contains(elapsed) {
-                reader = Reader(id: 42, createdAt: playback.startedAt, hasRead: true)
+                id = 42
             } else if (59...61).contains(elapsed) {
-                reader = Reader(id: 41, createdAt: playback.startedAt, hasRead: true)
+                id = 41
             } else {
                 return nil
             }
-            return NetEasePlaybackCache.verifiedID(candidates: ids, readers: [reader], startedAt: playback.startedAt)
+            return Snapshot(launchDate: start, readers: [cacheReader(id, createdAt: playback.startedAt)], completeForComparison: true)
         }, requestData: transport.request)
         var track: ArtworkState.Track?
         func begin(_ offset: TimeInterval, item: String, position: Double = 0, playing: Bool = true) {
@@ -620,6 +634,85 @@ private final class FixtureClock {
         print("PASS NetEase current cache reader, stale and competing files, and per-play edition verification")
     }
 
+    @MainActor private static func resolveAgedCacheAfterConflict() async throws {
+        typealias Snapshot = NetEasePlaybackCache.Snapshot
+        let start = Date().addingTimeInterval(-3.5)
+        let birth = start.addingTimeInterval(-27.2)
+        let first = cacheReader(44, createdAt: birth, offset: 4096)
+        let advanced = cacheReader(44, createdAt: birth, offset: 8192)
+        func snapshot(_ readers: [NetEasePlaybackCache.Reader], complete: Bool = true, launch: Date? = nil) -> Snapshot {
+            Snapshot(launchDate: launch ?? start, readers: readers, completeForComparison: complete)
+        }
+        let candidates: Set<Int> = [41, 42, 43, 44]
+        let prior = snapshot([first])
+        func compare(_ latest: Snapshot) -> NetEasePlaybackCache.Verification {
+            NetEasePlaybackCache.verify(candidates: candidates, latest: latest, previous: prior, startedAt: start)
+        }
+        precondition(compare(snapshot([advanced])) == .verified(44))
+        precondition(compare(prior) == .waitingForMovement)
+        for rejected in [snapshot([]), snapshot([advanced, first]), snapshot([advanced], complete: false),
+                         snapshot([advanced], launch: start.addingTimeInterval(1)),
+                         snapshot([cacheReader(44, createdAt: birth, offset: 0)]),
+                         snapshot([cacheReader(44, createdAt: birth, offset: 20)]),
+                         snapshot([cacheReader(44, createdAt: birth, offset: advanced.offset, descriptor: 12)]),
+                         snapshot([cacheReader(44, createdAt: birth, offset: advanced.offset, inode: 102)]),
+                         snapshot([cacheReader(44, createdAt: birth.addingTimeInterval(1), offset: advanced.offset)]),
+                         snapshot([cacheReader(45, createdAt: birth, offset: advanced.offset)]),
+                         snapshot([advanced, cacheReader(41, createdAt: birth)])] {
+            precondition(compare(rejected) == .rejected)
+        }
+
+        for scenario in ["moves", "static", "new playback"] {
+            let began = Date().addingTimeInterval(-3.5)
+            let clock = FixtureClock(began)
+            let progress = PlaybackProgress()
+            let transport = NativeConflictTransport()
+            transport.candidateIDs = [41, 42, 43, 44]
+            let reads = CacheReadCount()
+            let occurred = began.addingTimeInterval(-27.2)
+            let lyrics = CompactLyrics(progress: progress, now: { clock.now }, resolveNativeID: { _ in nil },
+                                       readPlaybackCache: { _ in
+                let attempt = reads.next()
+                let moves = attempt >= 3 && scenario != "static"
+                let reader = cacheReader(44, createdAt: occurred, offset: moves ? 8192 : 4096)
+                return Snapshot(launchDate: began, readers: [reader], completeForComparison: true)
+            }, requestData: transport.request)
+            var track: ArtworkState.Track?
+            func startPlay(at time: Date, item: String) {
+                clock.now = time
+                progress.update(elapsed: 16, timestamp: time, rate: 1, duration: 100, playing: true, available: true)
+                let media: [String: Any] = ["title": "Sample Track", "artist": "Fixture Artist", "album": "Fixture Record",
+                                            "bundleIdentifier": ArtworkState.Track.netEaseSource, "processIdentifier": 111,
+                                            "contentItemIdentifier": item, "playing": true, "elapsedTimeMicros": 0,
+                                            "timestampEpochMicros": time.timeIntervalSince1970 * 1_000_000,
+                                            "durationMicros": 100_000_000, "playbackRate": 1]
+                track = ArtworkState.Track(media, previous: track)
+                lyrics.update(track: track, duration: 100, metadata: media)
+            }
+            lyrics.setPresentation(width: 180, visible: true)
+            startPlay(at: began, item: "first play")
+            await waitFor("equal offsets through the 800 ms check") { reads.count == 2 && !lyrics.canHint }
+            precondition(transport.searches == 1 && transport.lyricIDs.isEmpty)
+            if scenario == "new playback" {
+                startPlay(at: began.addingTimeInterval(6), item: "second play")
+                await waitFor("replay must establish new evidence for the same metadata") { reads.count == 4 }
+            } else {
+                clock.now = began.addingTimeInterval(6)
+                await waitFor("existing one-shot wake must check the earlier sample") { reads.count == 3 }
+            }
+            if scenario == "moves" {
+                await waitFor("only the verified native ID supplies lyrics") { lyrics.ready && !lyrics.line.text.isEmpty }
+                precondition(transport.lyricIDs == ["44"])
+            } else {
+                try await Task.sleep(for: .milliseconds(80))
+                precondition(!lyrics.ready && transport.lyricIDs.isEmpty)
+            }
+            precondition(transport.searches == 1)
+            lyrics.setPresentation(width: 0, visible: false)
+        }
+        print("PASS aged NetEase cache requires movement, keeps evidence until the one-shot wake, and resolves four ties without guessing")
+    }
+
     private static func records(_ url: URL) throws -> [[String: Any]] {
         try String(contentsOf: url, encoding: .utf8).split(separator: "\n").map {
             try JSONSerialization.jsonObject(with: Data($0.utf8)) as! [String: Any]
@@ -629,6 +722,13 @@ private final class FixtureClock {
     private static func object(_ url: URL) throws -> [String: Any] {
         try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
     }
+}
+
+private final class CacheReadCount: @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls = 0
+    var count: Int { lock.withLock { calls } }
+    func next() -> Int { lock.withLock { calls += 1; return calls } }
 }
 
 private final class NativeIDFixture: @unchecked Sendable {
@@ -650,6 +750,7 @@ private final class NativeIDFixture: @unchecked Sendable {
 @MainActor private final class NativeConflictTransport {
     private(set) var searches = 0
     private(set) var lyricIDs: [String] = []
+    var candidateIDs = [41, 42, 43]
     var holdSearch = false
     private(set) var pendingSearch: CheckedContinuation<Void, Never>?
     var holdVerifiedResponse = false
@@ -677,7 +778,7 @@ private final class NativeIDFixture: @unchecked Sendable {
         case "/api/search/get/web":
             searches += 1
             if holdSearch { await withCheckedContinuation { pendingSearch = $0 } }
-            let tracks: [[String: Any]] = [41, 42, 43].map { id in
+            let tracks: [[String: Any]] = candidateIDs.map { id in
                 ["id": id, "name": "Sample Track", "artists": [["name": "Fixture Artist"]],
                  "album": ["name": "Fixture Record"], "duration": 100_000]
             }

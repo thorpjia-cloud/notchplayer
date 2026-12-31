@@ -206,7 +206,7 @@ final class CompactLyrics: ObservableObject {
     private let progress: PlaybackProgress
     private let requestData: (URLRequest) async throws -> (Data, URLResponse)
     private let resolveNativeID: @Sendable (ArtworkState.AlbumTrack) -> String?
-    private let resolvePlaybackID: @Sendable ([Int], NetEasePlaybackCache.Playback) -> Int?
+    private let readPlaybackCache: @Sendable (NetEasePlaybackCache.Playback) -> NetEasePlaybackCache.Snapshot?
     private let now: () -> Date
     private let health: LyricHealthMonitor
     private var track: Track?
@@ -232,6 +232,9 @@ final class CompactLyrics: ObservableObject {
     private var nativeRetryTimer: Timer?
     private var netEasePlayback: NetEasePlaybackCache.Playback?
     private var netEasePausedMicros: Double?
+    private var playbackCacheEpoch: UInt64 = 0
+    private var playbackCacheEvidence: (revision: UUID, playback: NetEasePlaybackCache.Playback,
+                                        candidates: Set<Int>, sample: NetEasePlaybackCache.Snapshot)?
     private var catalogPausedUntil: [CatalogProvider: Date] = [:]
     private var appleCatalogPausedUntil = Date.distantPast
     private var width: CGFloat = 0
@@ -281,14 +284,14 @@ final class CompactLyrics: ObservableObject {
          resolveNativeID: @escaping @Sendable (ArtworkState.AlbumTrack) -> String? = {
              HighResolutionArtwork.netEaseTrackID(track: $0.track, duration: $0.duration)
          },
-         resolvePlaybackID: @escaping @Sendable ([Int], NetEasePlaybackCache.Playback) -> Int? = {
-             NetEasePlaybackCache.verifiedID(candidates: $0, playback: $1)
+         readPlaybackCache: @escaping @Sendable (NetEasePlaybackCache.Playback) -> NetEasePlaybackCache.Snapshot? = {
+             NetEasePlaybackCache.snapshot(playback: $0)
          },
          requestData: @escaping (URLRequest) async throws -> (Data, URLResponse)) {
         self.progress = progress
         self.requestData = requestData
         self.resolveNativeID = resolveNativeID
-        self.resolvePlaybackID = resolvePlaybackID
+        self.readPlaybackCache = readPlaybackCache
         self.now = now
         self.health = health ?? LyricHealthMonitor()
     }
@@ -425,6 +428,7 @@ final class CompactLyrics: ObservableObject {
             if !correctingNativeDuration || observedPlayback != nil { netEasePlayback = observedPlayback }
             self.track = candidate
             lookupRevision = UUID()
+            playbackCacheEvidence = nil
             healthTimeline = nil
             filteredMiss = false
             knownUntimedMiss = false
@@ -501,7 +505,12 @@ final class CompactLyrics: ObservableObject {
     private func scheduleNativeRetry() {
         nativeRetryTimer?.invalidate()
         nativeRetryTimer = nil
-        guard case .netEase = track, nativeRetryEligible, request == nil else { return }
+        guard case .netEase = track, nativeRetryEligible else {
+            playbackCacheEvidence = nil
+            playbackCacheEpoch &+= 1
+            return
+        }
+        guard request == nil else { return }
         let blockedUntil = catalogPausedUntil[.netEase] ?? .distantPast
         let fireAt: Date
         if let failure = nativeFailure {
@@ -1010,24 +1019,41 @@ final class CompactLyrics: ObservableObject {
     }
 
     private func playbackCacheID(_ candidates: [Int], revision: UUID, waitForReader: Bool) async -> Int? {
-        guard (2...3).contains(candidates.count), let playback = netEasePlayback,
-              visible, lookupVisible, !hiddenForTrack, progress.isAdvancing else { return nil }
-        let resolve = resolvePlaybackID
-        let first = await Task.detached(priority: .utility) { resolve(candidates, playback) }.value
+        guard (2...30).contains(candidates.count), let playback = netEasePlayback, nativeRetryEligible else { return nil }
+        let candidateSet = Set(candidates)
+        let epoch = playbackCacheEpoch
+        let read = readPlaybackCache
         func stillPlaying() -> Bool {
             !Task.isCancelled && lookupRevision == revision && netEasePlayback == playback
-                && visible && lookupVisible && !hiddenForTrack && progress.isAdvancing
+                && playbackCacheEpoch == epoch && nativeRetryEligible
         }
-        guard stillPlaying() else { return nil }
-        if let first, candidates.contains(first) { return first }
+        func inspect() async -> Int? {
+            let latest = await Task.detached(priority: .utility) { read(playback) }.value
+            guard stillPlaying() else { return nil }
+            let prior = playbackCacheEvidence.flatMap { evidence in
+                evidence.revision == revision && evidence.playback == playback && evidence.candidates == candidateSet
+                    ? evidence.sample : nil
+            }
+            guard let latest else { playbackCacheEvidence = nil; return nil }
+            switch NetEasePlaybackCache.verify(candidates: candidateSet, latest: latest, previous: prior,
+                                              startedAt: playback.startedAt) {
+            case .verified(let id):
+                playbackCacheEvidence = nil
+                return id
+            case .waitingForMovement:
+                playbackCacheEvidence = (revision, playback, candidateSet, latest)
+            case .rejected:
+                playbackCacheEvidence = nil
+            }
+            return nil
+        }
+        if let id = await inspect() { return id }
         // Search can finish before the player opens its reader. Give an unresolved
         // edition one more chance at startup, without polling the cache.
-        guard waitForReader, now().timeIntervalSince(playback.startedAt) <= 5 else { return nil }
+        guard stillPlaying(), waitForReader, now().timeIntervalSince(playback.startedAt) <= 5 else { return nil }
         do { try await Task.sleep(for: .milliseconds(800)) } catch { return nil }
         guard stillPlaying() else { return nil }
-        let second = await Task.detached(priority: .utility) { resolve(candidates, playback) }.value
-        guard stillPlaying(), let second, candidates.contains(second) else { return nil }
-        return second
+        return await inspect()
     }
 
     private func fetchNetEaseCatalog(_ song: CatalogLyrics, evidence: LookupEvidence?,
@@ -1045,14 +1071,7 @@ final class CompactLyrics: ObservableObject {
             search = await fetchNetEaseIDs(song, includeArtist: false, limit: limit, evidence: evidence, nativeFallback: nativeFallback)
         }
         guard case .found(let ids) = search else { return search.decode { _ in nil } }
-        // Keep the request budget and never use the fallback to resolve ambiguity.
-        guard ids.count <= (nativeFallback ? 3 : 2) else {
-            evidence?.filteredProvider = .netEase
-            if nativeFallback { evidence?.nativeIDConflict = true }
-            return .found([])
-        }
-
-        if let nativeRevision, let evidence, ids.count > 1 {
+        if let nativeRevision, let evidence, (2...30).contains(ids.count) {
             evidence.nativeCandidates = ids
             let verified = await playbackCacheID(ids, revision: nativeRevision, waitForReader: true)
             guard !Task.isCancelled else { return .unavailable }
@@ -1063,6 +1082,13 @@ final class CompactLyrics: ObservableObject {
                 return await fetchNetEaseID(String(id), duration: song.duration, evidence: evidence, native: true)
                     .decode { song.netEaseCues($0) }
             }
+        }
+
+        // Only the local check can resolve a larger tie. Cap the lyric requests for consensus.
+        guard ids.count <= (nativeFallback ? 3 : 2) else {
+            evidence?.filteredProvider = .netEase
+            if nativeFallback { evidence?.nativeIDConflict = true }
+            return .found([])
         }
 
         var best: [LyricCue] = []
