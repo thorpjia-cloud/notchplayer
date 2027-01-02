@@ -750,7 +750,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var panelStyleSubscription: AnyCancellable?
     private var launchedAtLogin = false
     var panel: NookPanel!
-    var mouseTimer: Timer?
     var monitor: Any?
     var screenObserver: NSObjectProtocol?
     var globalClickMonitor: Any?
@@ -956,7 +955,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let generation = presenceGeneration
         model.acceptsInteraction = false
         panel.ignoresMouseEvents = true
-        mouseTimer?.invalidate(); mouseTimer = nil
+        media.spectrum.frameClock.mouse = nil
         resetArtworkSwipe()
         resetCompactSwipe()
         panel.contentView?.menu?.cancelTracking()
@@ -977,11 +976,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 } completion: { [weak self] in
                     guard let self, self.presenceGeneration == generation else { return }
                     self.model.acceptsInteraction = true
-                    let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
+                    self.media.spectrum.frameClock.mouse = { [weak self] in
                         MainActor.assumeIsolated { self?.trackMouse() }
                     }
-                    self.mouseTimer = timer
-                    RunLoop.main.add(timer, forMode: .common)
                 }
             }
         } else {
@@ -1295,7 +1292,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         resetArtworkSwipe()
         resetCompactSwipe()
         lyricHintSubscription?.cancel()
-        media.stop(); mouseTimer?.invalidate(); focusRelease?.cancel()
+        media.spectrum.frameClock.mouse = nil
+        media.stop(); focusRelease?.cancel()
         if let monitor { NSEvent.removeMonitor(monitor) }
         if let globalClickMonitor { NSEvent.removeMonitor(globalClickMonitor) }
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }

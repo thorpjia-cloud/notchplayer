@@ -171,6 +171,30 @@ final class SpectrumAnalyzer {
     }
 }
 
+final class PlaybackFrameClock {
+    var mouse: (() -> Void)? { didSet { updateTimer() } }
+    var waveform: ((TimeInterval) -> Void)? { didSet { updateTimer() } }
+    private var timer: Timer?
+
+    deinit { timer?.invalidate() }
+
+    private func updateTimer() {
+        assert(Thread.isMainThread)
+        guard mouse != nil || waveform != nil else {
+            timer?.invalidate()
+            timer = nil
+            return
+        }
+        guard timer == nil else { return }
+        let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
+            self?.mouse?()
+            self?.waveform?(ProcessInfo.processInfo.systemUptime)
+        }
+        self.timer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+}
+
 final class AudioSpectrum: ObservableObject {
     private static let zeroLevels = [CGFloat](repeating: 0, count: SpectrumAnalyzer.ranges.count)
     private let levelSubject = CurrentValueSubject<[CGFloat], Never>(zeroLevels)
@@ -183,7 +207,7 @@ final class AudioSpectrum: ObservableObject {
     private let audioQueue = DispatchQueue(label: "local.nooklab.spectrum", qos: .userInitiated)
     private let captureQueue = DispatchQueue(label: "local.nooklab.capture")
     private var generation = 0
-    private var timer: Timer?
+    let frameClock = PlaybackFrameClock()
     private var visible = true
     private var activeSource: SpectrumSource?
     // These fields and the Core Audio listener live on captureQueue.
@@ -346,26 +370,22 @@ final class AudioSpectrum: ObservableObject {
             if activeSource != nil || levelSubject.value.contains(where: { $0 > 0 }) { startSmoothing() }
         } else {
             // Keep the tap primed so the waveform can resume immediately as the panel closes.
-            timer?.invalidate()
-            timer = nil
+            frameClock.waveform = nil
         }
     }
     private func startSmoothing() {
-        guard visible, timer == nil else { return }
+        guard visible, frameClock.waveform == nil else { return }
         previousTick = ProcessInfo.processInfo.systemUptime
-        let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
+        frameClock.waveform = { [weak self] now in
             guard let self else { return }
-            let now = ProcessInfo.processInfo.systemUptime
             let dt = min(0.1, now - self.previousTick)
             self.previousTick = now
             let target = self.analyzer?.snapshot() ?? Array(repeating: 0, count: SpectrumAnalyzer.ranges.count)
             self.smooth(toward: target, over: dt)
             if self.analyzer == nil && self.levelSubject.value.allSatisfy({ $0 == 0 }) {
-                self.timer?.invalidate(); self.timer = nil
+                self.frameClock.waveform = nil
             }
         }
-        self.timer = timer
-        RunLoop.main.add(timer, forMode: .common)
     }
     func smooth(toward target: [Float], over elapsed: TimeInterval) {
         let next = zip(levelSubject.value, target).map { level, amplitude in
@@ -452,7 +472,7 @@ final class AudioSpectrum: ObservableObject {
             stopFollowingProcess()
             stopCapture()
         }
-        timer?.invalidate(); timer = nil
+        frameClock.waveform = nil
         publishLevels(Self.zeroLevels)
     }
     private static func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {

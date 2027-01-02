@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 struct LyricCue: Equatable {
@@ -1433,25 +1434,191 @@ final class CompactLyrics: ObservableObject {
     }
 }
 
+private extension CompactLyrics {
+    var displayRevision: UUID { lookupRevision }
+}
+
 struct CompactLyricLine: View {
-    @ObservedObject var lyrics: CompactLyrics
+    let lyrics: CompactLyrics
     let usesLightText: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        ZStack {
-            Text(lyrics.line.text)
-                .font(Font(LyricPhrase.font))
-                .foregroundStyle(usesLightText ? Color.white : Color.black.opacity(0.9))
-                .shadow(color: (usesLightText ? Color.black : Color.white).opacity(0.26), radius: 1, y: 0.5)
-                .lineLimit(1)
-                .id(lyrics.line.text)
-                .transition(reduceMotion ? .opacity : .asymmetric(insertion: .offset(y: 8).combined(with: .opacity),
-                                                                 removal: .offset(y: -8).combined(with: .opacity)))
+        NativeLine(lyrics: lyrics, usesLightText: usesLightText, reduceMotion: reduceMotion)
+            .frame(maxWidth: .infinity)
+            .frame(height: 20)
+            .clipped()
+    }
+
+    private struct NativeLine: NSViewRepresentable {
+        let lyrics: CompactLyrics
+        let usesLightText: Bool
+        let reduceMotion: Bool
+
+        func makeNSView(context: Context) -> LineView { LineView(frame: .zero) }
+        func updateNSView(_ view: LineView, context: Context) {
+            view.configure(usesLightText: usesLightText, reduceMotion: reduceMotion)
+            view.observe(lyrics)
         }
-        .frame(maxWidth: .infinity)
-        .frame(height: 20)
-        .clipped()
-        .animation(.easeOut(duration: 0.16), value: lyrics.line)
+        static func dismantleNSView(_ view: LineView, coordinator: ()) { view.stopObserving() }
+    }
+
+    final class LineView: NSView {
+        private let labels = [CATextLayer(), CATextLayer()]
+        private var current = 0
+        private var revision: UUID?
+        private var showedText = false
+        private var usesLightText = true
+        private var reduceMotion = false
+        private weak var lyrics: CompactLyrics?
+        private var subscription: AnyCancellable?
+
+        override init(frame: NSRect) {
+            super.init(frame: frame)
+            let backing = CALayer()
+            backing.masksToBounds = true
+            layer = backing
+            wantsLayer = true
+            setAccessibilityRole(.staticText)
+            setAccessibilityElement(false)
+
+            for label in labels {
+                label.alignmentMode = .center
+                label.truncationMode = .end
+                label.isWrapped = false
+                label.opacity = 0
+                label.shadowOpacity = 0.26
+                label.shadowRadius = 1
+                label.shadowOffset = CGSize(width: 0, height: -0.5)
+                label.contentsScale = 2
+                backing.addSublayer(label)
+            }
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        override var isOpaque: Bool { false }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func layout() {
+            super.layout()
+            let font = LyricPhrase.font
+            let height = ceil(font.ascender - font.descender + font.leading)
+            let frame = CGRect(x: bounds.minX, y: bounds.midY - height / 2, width: bounds.width, height: height)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for label in labels where label.frame != frame { label.frame = frame }
+            CATransaction.commit()
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            updateContentsScale()
+        }
+
+        override func viewDidChangeBackingProperties() {
+            super.viewDidChangeBackingProperties()
+            updateContentsScale()
+        }
+
+        private func updateContentsScale() {
+            guard let scale = window?.backingScaleFactor else { return }
+            for label in labels where label.contentsScale != scale { label.contentsScale = scale }
+        }
+
+        func configure(usesLightText: Bool, reduceMotion: Bool) {
+            if self.reduceMotion != reduceMotion && reduceMotion {
+                for label in labels { label.removeAnimation(forKey: "slide") }
+            }
+            self.reduceMotion = reduceMotion
+            guard self.usesLightText != usesLightText else { return }
+            self.usesLightText = usesLightText
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for label in labels {
+                if let text = (label.string as? NSAttributedString)?.string { write(text, to: label) }
+            }
+            CATransaction.commit()
+        }
+
+        func observe(_ lyrics: CompactLyrics) {
+            guard self.lyrics !== lyrics else { return }
+            stopObserving()
+            self.lyrics = lyrics
+            subscription = lyrics.$line.removeDuplicates().sink { [weak self, weak lyrics] phrase in
+                guard let self, let lyrics else { return }
+                self.show(phrase.text, revision: lyrics.displayRevision)
+            }
+        }
+
+        func stopObserving() {
+            subscription?.cancel()
+            subscription = nil
+            lyrics = nil
+            revision = nil
+            showedText = false
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for label in labels {
+                label.removeAllAnimations()
+                label.string = nil
+                label.opacity = 0
+            }
+            CATransaction.commit()
+            setAccessibilityValue(nil)
+            setAccessibilityElement(false)
+        }
+
+        private func write(_ text: String, to label: CATextLayer) {
+            let foreground = usesLightText ? NSColor.white : NSColor.black.withAlphaComponent(0.9)
+            label.string = NSAttributedString(string: text, attributes: [.font: LyricPhrase.font, .foregroundColor: foreground])
+            label.shadowColor = (usesLightText ? NSColor.black : NSColor.white).cgColor
+        }
+
+        func show(_ text: String, revision: UUID) {
+            let outgoing = labels[current]
+            if self.revision == revision, (outgoing.string as? NSAttributedString)?.string == text { return }
+            let animate = self.revision == revision && showedText
+            self.revision = revision
+            showedText = animate || !text.isEmpty
+
+            // Start the exit from the visible position even if the previous entry is still moving.
+            let presentation = outgoing.presentation()
+            let outgoingOpacity = presentation?.opacity ?? outgoing.opacity
+            let outgoingOffset = presentation?.transform.m42 ?? 0
+            current = 1 - current
+            let incoming = labels[current]
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            outgoing.removeAllAnimations()
+            incoming.removeAllAnimations()
+            write(text, to: incoming)
+            incoming.opacity = text.isEmpty ? 0 : 1
+            outgoing.opacity = 0
+            if animate {
+                if outgoingOpacity > 0 {
+                    animateLayer(outgoing, keyPath: "opacity", key: "fade", from: CGFloat(outgoingOpacity), to: 0)
+                    if !reduceMotion { animateLayer(outgoing, keyPath: "transform.translation.y", key: "slide", from: outgoingOffset, to: 8) }
+                }
+                if !text.isEmpty {
+                    animateLayer(incoming, keyPath: "opacity", key: "fade", from: 0, to: 1)
+                    if !reduceMotion { animateLayer(incoming, keyPath: "transform.translation.y", key: "slide", from: -8, to: 0) }
+                }
+            }
+            CATransaction.commit()
+
+            setAccessibilityValue(text.isEmpty ? nil : text)
+            setAccessibilityElement(!text.isEmpty)
+        }
+
+        private func animateLayer(_ label: CATextLayer, keyPath: String, key: String, from: CGFloat, to: CGFloat) {
+            let animation = CABasicAnimation(keyPath: keyPath)
+            animation.fromValue = from
+            animation.toValue = to
+            animation.duration = 0.16
+            animation.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            label.add(animation, forKey: key)
+        }
     }
 }

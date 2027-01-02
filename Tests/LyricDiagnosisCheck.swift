@@ -139,6 +139,9 @@ private final class FixtureDefaults: UserDefaults {
             try? await Task.sleep(for: .seconds(8))
             return
         }
+        // Register the fixture as an AppKit process for the source-liveness checks.
+        // Native lyric layer rendering does not initialize NSApplication by itself.
+        _ = NSApplication.shared
         await fixtureProcessChecks()
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [DiagnosisLyrics.self]
@@ -409,10 +412,17 @@ private final class FixtureDefaults: UserDefaults {
     }
 
     @MainActor private static func render(_ lyrics: CompactLyrics, lightText: Bool) -> Data {
-        let view = CompactLyricLine(lyrics: lyrics, usesLightText: lightText)
-            .frame(width: 180, height: 20)
-        let renderer = ImageRenderer(content: view)
-        return renderer.nsImage!.tiffRepresentation!
+        let frame = CGRect(x: 0, y: 0, width: 180, height: 20)
+        let view = CompactLyricLine.LineView(frame: frame)
+        view.configure(usesLightText: lightText, reduceMotion: false)
+        view.observe(lyrics)
+        view.layer?.frame = frame
+        view.layout()
+        let canvas = CGContext(data: nil, width: Int(frame.width), height: Int(frame.height),
+                               bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                               bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        view.layer!.render(in: canvas)
+        return Data(bytes: canvas.data!, count: canvas.bytesPerRow * canvas.height)
     }
 
     @MainActor private static func modelAndGeometryChecks() {
