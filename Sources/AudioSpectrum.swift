@@ -1,5 +1,6 @@
 import AppKit
 import Accelerate
+import Combine
 import CoreAudio
 import Darwin
 
@@ -7,17 +8,18 @@ import Darwin
 final class SpectrumAnalyzer {
     static let count = 2048
     static let ranges: [ClosedRange<Double>] = [60...160, 160...400, 400...1000, 1000...2500, 2500...6300, 6300...16000]
-    private let sampleRate: Double
+    private let bands: [Range<Int>]
     private let setup = vDSP_create_fftsetup(11, FFTRadix(kFFTRadix2))!
     private var window = [Float](repeating: 0, count: count)
-    private var ring = [[Float]](repeating: [Float](repeating: 0, count: count), count: 2)
+    private var leftRing = [Float](repeating: 0, count: count)
+    private var rightRing = [Float](repeating: 0, count: count)
     private var work = [Float](repeating: 0, count: count)
     private var real = [Float](repeating: 0, count: count / 2)
     private var imaginary = [Float](repeating: 0, count: count / 2)
     private var power = [Float](repeating: 0, count: count / 2)
+    private var rightPower = [Float](repeating: 0, count: count / 2)
     private var cursor = 0
-    private var received = 0
-    private var hop = 0
+    private var framesUntilAnalysis = count
     private var normalization: Float = 1
     private let lock = NSLock()
     private var latest = [Float](repeating: 0, count: SpectrumAnalyzer.ranges.count)
@@ -25,19 +27,30 @@ final class SpectrumAnalyzer {
     private(set) var receivedSignal = false
 
     init(sampleRate: Double) {
-        self.sampleRate = sampleRate
+        bands = Self.ranges.map { range in
+            guard sampleRate.isFinite && sampleRate > 0 else { return 0..<0 }
+            let lastBin = Double(Self.count / 2)
+            let lower = Int(min(lastBin, max(1, ceil(range.lowerBound * Double(Self.count) / sampleRate))))
+            let upper = Int(min(lastBin, ceil(range.upperBound * Double(Self.count) / sampleRate)))
+            return lower..<max(lower, upper)
+        }
         vDSP_hann_window(&window, vDSP_Length(Self.count), Int32(vDSP_HANN_NORM))
-        normalization = 1 / (2 * Float(Self.count) * window.reduce(0) { $0 + $1 * $1 })
+        normalization = 0.5 / (2 * Float(Self.count) * window.reduce(0) { $0 + $1 * $1 })
     }
     deinit { vDSP_destroy_fftsetup(setup) }
 
     func push(left: Float, right: Float) {
-        ring[0][cursor] = left.isFinite ? left : 0
-        ring[1][cursor] = right.isFinite ? right : 0
-        cursor = (cursor + 1) % Self.count
-        received += 1; hop += 1
-        if received >= Self.count && hop >= 512 {
-            hop = 0
+        leftRing[cursor] = left.isFinite ? left : 0
+        rightRing[cursor] = right.isFinite ? right : 0
+        advance(1)
+    }
+
+    private func advance(_ frames: Int) {
+        cursor += frames
+        if cursor == Self.count { cursor = 0 }
+        framesUntilAnalysis -= frames
+        if framesUntilAnalysis == 0 {
+            framesUntilAnalysis = 512
             analyze()
         }
     }
@@ -47,51 +60,110 @@ final class SpectrumAnalyzer {
         let channels = Int(first.mNumberChannels)
         guard channels > 0 else { return }
         let frames = Int(first.mDataByteSize) / MemoryLayout<Float>.size / channels
+        guard frames > 0 else { return }
         let samples = data.assumingMemoryBound(to: Float.self)
         if channels >= 2 {
-            for i in 0..<frames { push(left: samples[i * channels], right: samples[i * channels + 1]) }
+            append(samples, leftStride: channels, samples + 1, rightStride: channels, frames: frames)
         } else if buffers.count > 1, let rightData = buffers[1].mData {
             let right = rightData.assumingMemoryBound(to: Float.self)
             let rightChannels = max(1, Int(buffers[1].mNumberChannels))
             let rightFrames = Int(buffers[1].mDataByteSize) / MemoryLayout<Float>.size / rightChannels
-            for i in 0..<min(frames, rightFrames) { push(left: samples[i], right: right[i * rightChannels]) }
+            append(samples, leftStride: 1, right, rightStride: rightChannels, frames: min(frames, rightFrames))
         } else {
-            for i in 0..<frames { push(left: samples[i], right: samples[i]) }
+            append(samples, leftStride: 1, samples, rightStride: 1, frames: frames)
         }
     }
-    private func analyze() {
-        for k in power.indices { power[k] = 0 }
-        for channel in 0..<2 {
-            for i in 0..<Self.count { work[i] = ring[channel][(cursor + i) % Self.count] * window[i] }
-            real.withUnsafeMutableBufferPointer { r in
-                imaginary.withUnsafeMutableBufferPointer { im in
-                    var split = DSPSplitComplex(realp: r.baseAddress!, imagp: im.baseAddress!)
-                    work.withUnsafeBufferPointer { input in
-                        input.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: Self.count / 2) {
-                            vDSP_ctoz($0, 2, &split, 1, vDSP_Length(Self.count / 2))
+
+    private func append(_ left: UnsafePointer<Float>, leftStride: Int, _ right: UnsafePointer<Float>,
+                        rightStride: Int, frames: Int) {
+        var consumed = 0
+        while consumed < frames {
+            let length = min(frames - consumed, Self.count - cursor, framesUntilAnalysis)
+            let leftStart = left + consumed * leftStride
+            let rightStart = right + consumed * rightStride
+            leftRing.withUnsafeMutableBufferPointer { leftBuffer in
+                rightRing.withUnsafeMutableBufferPointer { rightBuffer in
+                    let leftTarget = leftBuffer.baseAddress! + cursor
+                    let rightTarget = rightBuffer.baseAddress! + cursor
+                    if leftStart == rightStart && leftStride == rightStride {
+                        for index in 0..<length {
+                            let sample = leftStart[index * leftStride]
+                            let finite = sample.isFinite ? sample : 0
+                            leftTarget[index] = finite
+                            rightTarget[index] = finite
+                        }
+                    } else {
+                        for index in 0..<length {
+                            let l = leftStart[index * leftStride]
+                            let r = rightStart[index * rightStride]
+                            leftTarget[index] = l.isFinite ? l : 0
+                            rightTarget[index] = r.isFinite ? r : 0
                         }
                     }
-                    vDSP_fft_zrip(setup, &split, 1, 11, FFTDirection(FFT_FORWARD))
-                    // Sum channel power separately: opposite-phase stereo must not cancel.
-                    for k in 1..<Self.count / 2 { power[k] += (r[k] * r[k] + im[k] * im[k]) * 0.5 * normalization }
+                }
+            }
+            advance(length)
+            consumed += length
+        }
+    }
+
+    private func spectrum(of ring: [Float], into output: UnsafeMutablePointer<Float>) {
+        let tail = Self.count - cursor
+        ring.withUnsafeBufferPointer { samples in
+            window.withUnsafeBufferPointer { weights in
+                work.withUnsafeMutableBufferPointer { fftInput in
+                    let destination = fftInput.baseAddress!
+                    let source = samples.baseAddress!
+                    let window = weights.baseAddress!
+                    vDSP_vmul(source + cursor, 1, window, 1, destination, 1, vDSP_Length(tail))
+                    if cursor > 0 {
+                        vDSP_vmul(source, 1, window + tail, 1, destination + tail, 1, vDSP_Length(cursor))
+                    }
                 }
             }
         }
-        let levels = Self.ranges.map { range -> Float in
-            let lower = max(1, Int(ceil(range.lowerBound * Double(Self.count) / sampleRate)))
-            let upper = min(Self.count / 2, Int(ceil(range.upperBound * Double(Self.count) / sampleRate)))
-            guard lower < upper else { return 0 }
-            let energy = power[lower..<upper].reduce(0, +)
-            let decibels = 10 * log10(max(energy, 1e-12))
-            // Keep a shared dB scale. Ease in near the noise floor and leave headroom for peaks.
-            let level = max(0, min(1, (decibels + 54) / 54))
-            return level * level * (3 - 2 * level)
+        real.withUnsafeMutableBufferPointer { r in
+            imaginary.withUnsafeMutableBufferPointer { im in
+                var split = DSPSplitComplex(realp: r.baseAddress!, imagp: im.baseAddress!)
+                work.withUnsafeBufferPointer { input in
+                    input.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: Self.count / 2) {
+                        vDSP_ctoz($0, 2, &split, 1, vDSP_Length(Self.count / 2))
+                    }
+                }
+                vDSP_fft_zrip(setup, &split, 1, 11, FFTDirection(FFT_FORWARD))
+                vDSP_zvmags(&split, 1, output, 1, vDSP_Length(Self.count / 2))
+            }
+        }
+    }
+
+    private func analyze() {
+        // Keep channels separate through the FFT so opposite-phase stereo does not cancel.
+        let levels = power.withUnsafeMutableBufferPointer { left in
+            rightPower.withUnsafeMutableBufferPointer { right in
+                let sum = left.baseAddress!
+                spectrum(of: leftRing, into: sum)
+                spectrum(of: rightRing, into: right.baseAddress!)
+                vDSP_vadd(sum, 1, right.baseAddress!, 1, sum, 1, vDSP_Length(left.count))
+                return bands.map { band -> Float in
+                    guard !band.isEmpty else { return 0 }
+                    var energy: Float = 0
+                    vDSP_sve(sum + band.lowerBound, 1, &energy, vDSP_Length(band.count))
+                    return Self.displayLevel(energy: energy * normalization)
+                }
+            }
         }
         if !receivedSignal && levels.contains(where: { $0 > 0.02 }) {
             receivedSignal = true
             NSLog("notchplayer spectrum: received non-silent PCM")
         }
         lock.lock(); latest = levels; lastFrame = ProcessInfo.processInfo.systemUptime; lock.unlock()
+    }
+
+    private static func displayLevel(energy: Float) -> Float {
+        let decibels = 10 * log10(max(energy, 1e-12))
+        // Keep a shared dB scale. Ease in near the noise floor and leave headroom for peaks.
+        let level = max(0, min(1, (decibels + 54) / 54))
+        return level * level * (3 - 2 * level)
     }
     func snapshot() -> [Float] {
         lock.lock(); defer { lock.unlock() }
@@ -100,7 +172,9 @@ final class SpectrumAnalyzer {
 }
 
 final class AudioSpectrum: ObservableObject {
-    @Published private(set) var levels: [CGFloat] = Array(repeating: 0, count: SpectrumAnalyzer.ranges.count)
+    private static let zeroLevels = [CGFloat](repeating: 0, count: SpectrumAnalyzer.ranges.count)
+    private let levelSubject = CurrentValueSubject<[CGFloat], Never>(zeroLevels)
+    var levelUpdates: AnyPublisher<[CGFloat], Never> { levelSubject.eraseToAnyPublisher() }
     @Published private(set) var status = "播放后显示实时频谱：从左到右为低频至高频"
     private var tap: AudioObjectID = 0
     private var device: AudioObjectID = 0
@@ -127,6 +201,7 @@ final class AudioSpectrum: ObservableObject {
         generation += 1
         let request = generation
         analyzer = nil
+        if source != nil || !visible { publishLevels(Self.zeroLevels) }
         startSmoothing()
         status = source == nil ? "播放已暂停" : "正在连接音频"
         // Core Audio can wait for system consent; never block the notch's UI thread.
@@ -268,7 +343,7 @@ final class AudioSpectrum: ObservableObject {
         guard self.visible != visible else { return }
         self.visible = visible
         if visible {
-            if activeSource != nil || levels.contains(where: { $0 > 0 }) { startSmoothing() }
+            if activeSource != nil || levelSubject.value.contains(where: { $0 > 0 }) { startSmoothing() }
         } else {
             // Keep the tap primed so the waveform can resume immediately as the panel closes.
             timer?.invalidate()
@@ -284,16 +359,24 @@ final class AudioSpectrum: ObservableObject {
             let dt = min(0.1, now - self.previousTick)
             self.previousTick = now
             let target = self.analyzer?.snapshot() ?? Array(repeating: 0, count: SpectrumAnalyzer.ranges.count)
-            let next = self.levels.enumerated().map { i, value -> CGFloat in
-                Self.smoothedLevel(value, toward: CGFloat(target[i]), over: dt)
-            }
-            if next != self.levels { self.levels = next }
-            if self.analyzer == nil && self.levels.allSatisfy({ $0 == 0 }) {
+            self.smooth(toward: target, over: dt)
+            if self.analyzer == nil && self.levelSubject.value.allSatisfy({ $0 == 0 }) {
                 self.timer?.invalidate(); self.timer = nil
             }
         }
         self.timer = timer
         RunLoop.main.add(timer, forMode: .common)
+    }
+    func smooth(toward target: [Float], over elapsed: TimeInterval) {
+        let next = zip(levelSubject.value, target).map { level, amplitude in
+            Self.smoothedLevel(level, toward: CGFloat(amplitude), over: elapsed)
+        }
+        publishLevels(next)
+    }
+
+    private func publishLevels(_ next: [CGFloat]) {
+        assert(Thread.isMainThread)
+        if next != levelSubject.value { levelSubject.send(next) }
     }
     static func smoothedLevel(_ level: CGFloat, toward target: CGFloat, over elapsed: TimeInterval) -> CGFloat {
         // Rise promptly on a beat and fall between beats while smoothing successive redraws.
@@ -370,7 +453,7 @@ final class AudioSpectrum: ObservableObject {
             stopCapture()
         }
         timer?.invalidate(); timer = nil
-        levels = Array(repeating: 0, count: SpectrumAnalyzer.ranges.count)
+        publishLevels(Self.zeroLevels)
     }
     private static func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
         AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)

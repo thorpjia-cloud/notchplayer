@@ -692,7 +692,8 @@ struct SpectrumBars: View {
     var gradients: [ArtworkPalette.WaveformGradient]
     var darkRim: Double
     var body: some View {
-        SpectrumBarDisplay(levels: spectrum.levels, gradients: gradients, darkRim: darkRim)
+        SpectrumBarDisplay(spectrum: spectrum, gradients: gradients, darkRim: darkRim)
+            .frame(width: SpectrumBarDisplay.width, height: SpectrumBarDisplay.height)
             .help(spectrum.status)
     }
 }
